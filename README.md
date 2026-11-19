@@ -7,8 +7,12 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Skills** — drop a `SKILL.md` folder into `skills/`, then `/reload`; the catalog goes into the system prompt and the agent loads full bodies on demand via `read_skill`
 - **MCP tools** — stdio (`command/args`) and streamable-HTTP (`url`) servers in `config.yaml`, hot-reloaded via `/reload`
 - **Built-in tools** — `web_fetch`, `web_search`, `read_file`/`write_file`/`list_files` (jailed to `workspace/`), optional admin-only `run_shell`
+- **Memory** — `workspace/MEMORY.md` edited by the agent via `memory_read`/`memory_write`; injected into the system prompt each turn
+- **Vision** — image attachments are sent to the model as base64 parts (needs a vision-capable model)
+- **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
+- **Usage stats** — `/stats` shows messages/replies/LLM calls/tokens/tool calls since startup (admin)
 
-No database, no queue: per-channel session history lives in memory and is capped by `agent.max_history`.
+No database, no queue: sessions are plain JSON files, memory is a markdown file.
 
 ## Quick start
 
@@ -71,11 +75,34 @@ identity:
 
 Start from `SYSTEM.md.example` / `SOUL.md.example`. Edits apply to **live conversations automatically** — the system prompt is re-synced every message, no `/reset` needed (`/reload` also re-reads them and reports `identity: SYSTEM+SOUL`).
 
+## Memory
+
+The agent keeps durable facts in `workspace/MEMORY.md` (path configurable under `memory:`). The
+file (capped by `memory.max_prompt_chars`) is injected into the system prompt every turn, and the
+agent updates it via `memory_read` / `memory_write`. Set `memory.enabled: false` to remove both
+tools and the injection. Unlike session history, memory survives `/reset` and restarts — clear it
+by deleting the file.
+
+## Sessions on disk
+
+With `sessions.enabled: true` each channel's history is written to `state/<channel>.json` after
+every reply and restored when the bot restarts (or when a new session starts after a gap).
+`/reset` deletes the file too. History is still capped in memory by `agent.max_history`.
+
+## Images
+
+Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
+so vision-capable models can see them. Oversized images (> `discord.max_image_mb`) and images
+beyond `discord.max_images` per message degrade to `[attachment: name]` notes. When someone uses
+Discord's reply feature, the referenced message is prefixed as `[replying to <author>: <text>]`
+so the agent knows what is being responded to.
+
 ## Slash commands
 
 - `/skills` — list installed skills
 - `/tools` — list available tools (🔒 = admin-only)
-- `/reset` — clear this channel's conversation memory
+- `/stats` — usage since startup: messages, replies, tokens, tool calls (admin)
+- `/reset` — clear this channel's conversation memory (RAM + `state/` file)
 - `/reload` — re-read config.yaml, skills and MCP servers (admin)
 
 ## Security notes
@@ -92,5 +119,9 @@ uv run pytest -q
 ```
 
 Covers: skills parsing/hot-reload, identity (SYSTEM.md/SOUL.md injection + live re-sync),
+memory (tools round-trip, prompt injection, truncation, disable),
+sessions (disk round-trip, restore, reset, disable),
+vision payloads (base64 parts, size/count caps, non-image notes),
+reply-to context prefixes, stats counters,
 agent loop (tool calls, history trim, iteration cap),
 tool dispatch (file jail, admin gate), and a real MCP stdio round-trip (spawn → list → call → reload → call).
