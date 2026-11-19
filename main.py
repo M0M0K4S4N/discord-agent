@@ -46,7 +46,10 @@ def main() -> None:
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills, mcp=mcp))
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
-    agent = Agent(cfg.agent, llm, skills, registry, identity=identity)
+    state_dir = cfg.state_dir if cfg.sessions.enabled else None
+    if state_dir is not None:
+        state_dir.mkdir(parents=True, exist_ok=True)
+    agent = Agent(cfg.agent, llm, skills, registry, identity=identity, state_dir=state_dir)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
     log.info(

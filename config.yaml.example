@@ -32,6 +32,10 @@ memory:
   file: MEMORY.md         # inside workspace; agent edits it via memory_read/memory_write
   max_prompt_chars: 4000  # how much memory is injected into the system prompt
 
+sessions:
+  enabled: true           # persist per-channel history to disk (survives restarts)
+  dir: state              # relative to this config file; /reset clears both memory and disk
+
 tools:
   web_fetch: true
   web_search: true

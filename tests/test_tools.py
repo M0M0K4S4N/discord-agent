@@ -1,6 +1,6 @@
 import asyncio
 
-from bot.config import AgentCfg, Config, DiscordCfg, IdentityCfg, LLMCfg, MemoryCfg, ToolsCfg
+from bot.config import AgentCfg, Config, DiscordCfg, IdentityCfg, LLMCfg, MemoryCfg, SessionsCfg, ToolsCfg
 from bot.mcp_bridge import MCPManager
 from bot.skills import SkillRegistry
 from bot.tools import ToolContext, ToolRegistry, html_to_text
@@ -13,6 +13,7 @@ def make_registry(tmp_path, tools_cfg: ToolsCfg | None = None):
         bot_token="x", discord=DiscordCfg(), llm=LLMCfg(), agent=AgentCfg(),
         tools=tools_cfg or ToolsCfg(), identity=IdentityCfg(ws / "SYSTEM.md", ws / "SOUL.md"),
         memory=MemoryCfg(),
+        sessions=SessionsCfg(), state_dir=ws / "state",
         skills_dirs=[], mcp_servers={}, workspace=ws,
     )
     registry = ToolRegistry(

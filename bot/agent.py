@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from pathlib import Path
 
 from .config import AgentCfg
 from .identity import IdentityStore
@@ -16,16 +18,52 @@ log = logging.getLogger("agent")
 
 class Agent:
     def __init__(self, cfg: AgentCfg, llm: LLMClient, skills: SkillRegistry, registry: ToolRegistry,
-                 identity: IdentityStore | None = None):
+                 identity: IdentityStore | None = None, state_dir: Path | None = None):
         self.cfg = cfg
         self.llm = llm
         self.skills = skills
         self.registry = registry
         self.identity = identity
+        self.state_dir = state_dir  # None = sessions are memory-only
         self.sessions: dict[str, list[dict]] = {}
+        self._restored: set[str] = set()
+
+    @staticmethod
+    def _safe_key(key: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", key)[:80]
+
+    def _session_file(self, key: str) -> Path | None:
+        if self.state_dir is None:
+            return None
+        return self.state_dir / f"{self._safe_key(key)}.json"
+
+    def _session(self, key: str) -> list[dict]:
+        if key not in self._restored:
+            self._restored.add(key)
+            f = self._session_file(key)
+            if f is not None and f.exists():
+                try:
+                    data = json.loads(f.read_text(encoding="utf-8"))
+                    if isinstance(data, list) and data:
+                        self.sessions[key] = data
+                        log.info("restored session %s (%d messages)", key, len(data))
+                except Exception:
+                    log.warning("could not restore session %s; starting fresh", key)
+        return self.sessions.setdefault(key, [])
+
+    def _save(self, key: str) -> None:
+        f = self._session_file(key)
+        if f is None or key not in self.sessions or not self.sessions[key]:
+            return
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(self.sessions[key], ensure_ascii=False), encoding="utf-8")
 
     def reset(self, key: str) -> None:
         self.sessions.pop(key, None)
+        self._restored.discard(key)
+        f = self._session_file(key)
+        if f is not None and f.exists():
+            f.unlink()
 
     def _system_prompt(self) -> str:
         base = self.cfg.system_prompt
@@ -67,7 +105,7 @@ class Agent:
         return prompt
 
     async def run(self, session_key: str, user_text: str | list, is_admin: bool = False) -> str:
-        msgs = self.sessions.setdefault(session_key, [])
+        msgs = self._session(session_key)
         # Re-sync the system prompt every turn: SYSTEM.md/SOUL.md/skill edits apply
         # to live conversations without /reset.
         sys_prompt = self._system_prompt()
@@ -85,6 +123,7 @@ class Agent:
                 reply = result.content.strip()
                 msgs.append({"role": "assistant", "content": reply})
                 self._trim(msgs)
+                self._save(session_key)
                 return reply or "(empty reply)"
             msgs.append(self._assistant_tool_msg(result))
             for tc in result.tool_calls:
@@ -92,6 +131,7 @@ class Agent:
                 out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
                 msgs.append({"role": "tool", "tool_call_id": tc.id,
                              "content": out[: self.cfg.max_tool_output_chars]})
+        self._save(session_key)
         return "(stopped: too many tool iterations)"
 
     def _assistant_tool_msg(self, result: LLMResult) -> dict:
