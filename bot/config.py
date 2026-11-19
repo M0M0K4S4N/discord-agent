@@ -23,6 +23,8 @@ class DiscordCfg:
     allow_guilds: list[str] = field(default_factory=list)
     allow_users: list[str] = field(default_factory=list)
     admin_users: list[str] = field(default_factory=list)
+    max_image_mb: int = 8  # larger image attachments are skipped (filename only)
+    max_images: int = 3    # images beyond this per message are skipped (filename only)
 
 
 @dataclass

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 
 import discord
@@ -29,6 +30,38 @@ def _split_message(text: str, limit: int = MAX_MSG_LEN) -> list[str]:
     if text:
         parts.append(text)
     return parts or [""]
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+
+
+def _looks_like_image(att) -> bool:
+    ctype = getattr(att, "content_type", "") or ""
+    if ctype.startswith("image/"):
+        return True
+    return att.filename.lower().endswith(tuple(IMAGE_EXTS))
+
+
+async def build_message_payload(text: str, attachments, max_image_mb: int, max_images: int):
+    """Return OpenAI message content: a string, or multimodal parts with base64 images."""
+    notes: list[str] = []
+    images = []
+    max_bytes = max_image_mb * 1024 * 1024
+    for att in attachments:
+        if _looks_like_image(att) and att.size <= max_bytes and len(images) < max_images:
+            images.append(att)
+        else:
+            notes.append(f"[attachment: {att.filename}]")
+    full_text = text + ("\n" + "\n".join(notes) if notes else "")
+    if not images:
+        return full_text
+    parts: list[dict] = [{"type": "text", "text": full_text or "(images attached)"}]
+    for att in images:
+        data = await att.read()
+        b64 = base64.b64encode(data).decode("ascii")
+        ctype = att.content_type or "image/png"
+        parts.append({"type": "image_url", "image_url": {"url": f"data:{ctype};base64,{b64}"}})
+    return parts
 
 
 class AgentBot(discord.Client):
@@ -125,14 +158,16 @@ class AgentBot(discord.Client):
         if target is None:
             return
         text = self._clean(message.content)
-        for attachment in message.attachments:
-            text += f"\n[attachment: {attachment.filename}]"
-        if not text.strip():
+        has_attachments = bool(message.attachments)
+        if not text.strip() and not has_attachments:
             return
         is_admin = self._is_admin(message.author.id)
         async with target.typing():
             try:
-                reply = await self.agent.run(str(target.id), text, is_admin=is_admin)
+                payload = await build_message_payload(
+                    text, message.attachments,
+                    self.cfg.discord.max_image_mb, self.cfg.discord.max_images)
+                reply = await self.agent.run(str(target.id), payload, is_admin=is_admin)
             except Exception as e:
                 log.exception("agent run failed")
                 reply = f"⚠️ agent error: `{e}`"

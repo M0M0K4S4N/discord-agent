@@ -66,7 +66,7 @@ class Agent:
                            "(empty — use memory_write to save durable facts or preferences; keep it compact)")
         return prompt
 
-    async def run(self, session_key: str, user_text: str, is_admin: bool = False) -> str:
+    async def run(self, session_key: str, user_text: str | list, is_admin: bool = False) -> str:
         msgs = self.sessions.setdefault(session_key, [])
         # Re-sync the system prompt every turn: SYSTEM.md/SOUL.md/skill edits apply
         # to live conversations without /reset.
