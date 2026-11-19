@@ -21,6 +21,8 @@ class ToolCall:
 class LLMResult:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
 
 class LLMClient:
@@ -48,4 +50,10 @@ class LLMClient:
             except json.JSONDecodeError:
                 args = {}
             calls.append(ToolCall(id=tc.id or "", name=tc.function.name or "", arguments=args))
-        return LLMResult(content=msg.content or "", tool_calls=calls)
+        usage = getattr(resp, "usage", None)
+        return LLMResult(
+            content=msg.content or "",
+            tool_calls=calls,
+            prompt_tokens=getattr(usage, "prompt_tokens", None),
+            completion_tokens=getattr(usage, "completion_tokens", None),
+        )

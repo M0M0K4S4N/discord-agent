@@ -14,6 +14,7 @@ from bot.identity import IdentityStore
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
 from bot.skills import SkillRegistry
+from bot.stats import Stats
 from bot.tools import ToolContext, ToolRegistry
 
 log = logging.getLogger("main")
@@ -46,10 +47,12 @@ def main() -> None:
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills, mcp=mcp))
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
+    stats = Stats()
     state_dir = cfg.state_dir if cfg.sessions.enabled else None
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
-    agent = Agent(cfg.agent, llm, skills, registry, identity=identity, state_dir=state_dir)
+    agent = Agent(cfg.agent, llm, skills, registry, identity=identity, state_dir=state_dir,
+                  stats=stats)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
     log.info(

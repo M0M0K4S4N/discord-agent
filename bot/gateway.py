@@ -119,6 +119,17 @@ class AgentBot(discord.Client):
             self.agent.reset(str(interaction.channel_id))
             await interaction.response.send_message("session cleared ✅", ephemeral=True)
 
+        @self.tree.command(name="stats", description="Usage stats since startup (admin)")
+        async def stats_cmd(interaction: discord.Interaction):
+            if not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "admin only — add your user id to `discord.admin_users` in config.yaml",
+                    ephemeral=True)
+                return
+            s = self.agent.stats
+            text = s.render(self.cfg.llm.model) if s is not None else "_stats disabled_"
+            await interaction.response.send_message(text, ephemeral=True)
+
         @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
         async def reload_cmd(interaction: discord.Interaction):
             if not self._is_admin(interaction.user.id):
