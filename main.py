@@ -1,0 +1,60 @@
+"""Entry point: uv run python main.py [config.yaml]"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+from bot.agent import Agent
+from bot.config import load_config
+from bot.gateway import AgentBot
+from bot.identity import IdentityStore
+from bot.llm import LLMClient
+from bot.mcp_bridge import MCPManager
+from bot.skills import SkillRegistry
+from bot.tools import ToolContext, ToolRegistry
+
+log = logging.getLogger("main")
+
+
+def _load_dotenv(path: Path) -> None:
+    """Tiny .env loader (no python-dotenv dependency); real env vars win."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    cfg_path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"
+    _load_dotenv(Path(cfg_path).parent / ".env")
+
+    cfg = load_config(cfg_path)
+
+    skills = SkillRegistry(cfg.skills_dirs)
+    n_skills = skills.reload()
+
+    cfg.workspace.mkdir(parents=True, exist_ok=True)
+    mcp = MCPManager(cfg.mcp_servers, tool_timeout_s=cfg.agent.tool_timeout_s)
+    registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills, mcp=mcp))
+    llm = LLMClient(cfg.llm)
+    identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
+    agent = Agent(cfg.agent, llm, skills, registry, identity=identity)
+
+    bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
+    log.info(
+        "starting: %d skills, %d mcp servers, model=%s @ %s",
+        n_skills, len(cfg.mcp_servers), cfg.llm.model, cfg.llm.base_url,
+    )
+    bot.run(cfg.bot_token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

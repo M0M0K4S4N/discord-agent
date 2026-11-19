@@ -1,0 +1,169 @@
+"""Discord gateway: DMs, mention-gated guild channels, auto-threads, slash commands."""
+
+from __future__ import annotations
+
+import logging
+
+import discord
+from discord import app_commands
+
+from .agent import Agent
+from .config import Config, load_config
+from .mcp_bridge import MCPManager
+from .skills import SkillRegistry
+from .tools import ToolRegistry
+
+log = logging.getLogger("gateway")
+
+MAX_MSG_LEN = 1900
+
+
+def _split_message(text: str, limit: int = MAX_MSG_LEN) -> list[str]:
+    parts: list[str] = []
+    while len(text) > limit:
+        cut = text.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        parts.append(text[:cut])
+        text = text[cut:].lstrip("\n")
+    if text:
+        parts.append(text)
+    return parts or [""]
+
+
+class AgentBot(discord.Client):
+    def __init__(self, cfg: Config, cfg_path: str, agent: Agent, skills: SkillRegistry,
+                 registry: ToolRegistry, mcp: MCPManager):
+        intents = discord.Intents.default()
+        intents.message_content = cfg.discord.message_content_intent
+        super().__init__(intents=intents)
+        self.cfg = cfg
+        self.cfg_path = cfg_path
+        self.agent = agent
+        self.skills = skills
+        self.registry = registry
+        self.mcp = mcp
+        self.tree = app_commands.CommandTree(self)
+        self._admin_ids = {int(u) for u in cfg.discord.admin_users}
+        self._user_allow = {int(u) for u in cfg.discord.allow_users}
+        self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
+
+    async def setup_hook(self) -> None:
+        await self.mcp.start_all()
+        self.registry.rebuild()
+        self._register_commands()
+        if self._guild_allow:
+            for gid in self._guild_allow:  # guild-scoped sync appears instantly
+                guild = discord.Object(id=gid)
+                self.tree.copy_global_to(guild=guild)
+                await self.tree.sync(guild=guild)
+        else:
+            await self.tree.sync()
+        log.info("slash commands synced")
+
+    async def close(self) -> None:
+        await self.mcp.close()
+        await super().close()
+
+    def _is_admin(self, user_id: int) -> bool:
+        return user_id in self._admin_ids
+
+    def _register_commands(self) -> None:
+        @self.tree.command(name="skills", description="List installed skills")
+        async def skills_cmd(interaction: discord.Interaction):
+            await interaction.response.send_message(
+                self.skills.catalog()[:1800] or "_no skills installed_", ephemeral=True)
+
+        @self.tree.command(name="tools", description="List available tools")
+        async def tools_cmd(interaction: discord.Interaction):
+            lines = [f"- `{t.name}`{' 🔒' if t.admin_only else ''} — {t.description}"
+                     for t in self.registry.tools]
+            await interaction.response.send_message(
+                ("\n".join(lines) or "_no tools_")[:1800], ephemeral=True)
+
+        @self.tree.command(name="reset", description="Clear this channel's conversation memory")
+        async def reset_cmd(interaction: discord.Interaction):
+            self.agent.reset(str(interaction.channel_id))
+            await interaction.response.send_message("session cleared ✅", ephemeral=True)
+
+        @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
+        async def reload_cmd(interaction: discord.Interaction):
+            if not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "admin only — add your user id to `discord.admin_users` in config.yaml",
+                    ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            try:
+                summary = await self._reload()
+            except Exception as e:
+                summary = f"⚠️ reload failed: `{e}`"
+            await interaction.followup.send(summary, ephemeral=True)
+
+    async def _reload(self) -> str:
+        cfg = load_config(self.cfg_path)
+        self.skills.dirs = cfg.skills_dirs
+        n_skills = self.skills.reload()
+        ident = self.agent.identity
+        if ident is not None:
+            ident.system_path = cfg.identity.system_path
+            ident.soul_path = cfg.identity.soul_path
+            ident.reload()
+        mcp_status = await self.mcp.reload(cfg.mcp_servers)
+        self.registry.rebuild()
+        mcp_summary = ", ".join(f"{k}: {v}" for k, v in mcp_status.items()) or "none"
+        ident_summary = f"identity: {ident.label}" if ident is not None else "identity: off"
+        return (f"reloaded ✅ — {n_skills} skills, {len(self.registry.tools)} tools "
+                f"| MCP: {mcp_summary} | {ident_summary}")
+
+    async def on_message(self, message: discord.Message) -> None:
+        if message.author.bot or self.user is None:
+            return
+        if self._user_allow and message.author.id not in self._user_allow:
+            return
+        target = await self._route(message)
+        if target is None:
+            return
+        text = self._clean(message.content)
+        for attachment in message.attachments:
+            text += f"\n[attachment: {attachment.filename}]"
+        if not text.strip():
+            return
+        is_admin = self._is_admin(message.author.id)
+        async with target.typing():
+            try:
+                reply = await self.agent.run(str(target.id), text, is_admin=is_admin)
+            except Exception as e:
+                log.exception("agent run failed")
+                reply = f"⚠️ agent error: `{e}`"
+        for chunk in _split_message(reply.strip() or "(empty reply)"):
+            await target.send(chunk)
+
+    async def _route(self, message: discord.Message) -> discord.abc.Messageable | None:
+        ch = message.channel
+        if isinstance(ch, discord.DMChannel):
+            return ch
+        guild = message.guild
+        if guild is None or (self._guild_allow and guild.id not in self._guild_allow):
+            return None
+        if isinstance(ch, discord.Thread) and ch.owner_id == self.user.id:
+            return ch  # our own threads: always respond
+        if self.user in message.mentions:
+            if self.cfg.discord.auto_thread and isinstance(ch, discord.TextChannel):
+                try:
+                    snippet = self._clean(message.content).strip().replace("\n", " ")
+                    return await message.create_thread(name=snippet[:80] or "conversation",
+                                                       auto_archive_duration=1440)
+                except discord.HTTPException:
+                    log.warning("could not create thread; replying in channel")
+            return ch
+        if not self.cfg.discord.require_mention:
+            return ch
+        return None
+
+    def _clean(self, content: str) -> str:
+        if self.user is None:
+            return content
+        for token in (f"<@{self.user.id}>", f"<@!{self.user.id}>"):
+            content = content.replace(token, "")
+        return content.strip()

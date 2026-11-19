@@ -1,0 +1,252 @@
+"""Tool registry: built-in tools + skill loader + bridged MCP tools, all as OpenAI function schemas."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import unquote, urlparse
+
+import httpx
+
+from .config import Config
+from .mcp_bridge import MCPManager
+from .skills import SkillRegistry
+
+UA = "Mozilla/5.0 (compatible; discord-agent-bot/0.1)"
+
+
+@dataclass
+class ToolContext:
+    cfg: Config
+    workspace: Path
+    skills: SkillRegistry
+    mcp: MCPManager
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    parameters: dict
+    handler: Callable[..., Awaitable[str]]
+    admin_only: bool = False
+
+
+# ---------- built-in implementations ----------
+
+class _TextExtract(HTMLParser):
+    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6",
+             "pre", "table", "title", "section", "article", "header", "footer"}
+    SKIP = {"script", "style", "noscript"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self._skip += 1
+        elif tag in self.BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def html_to_text(html: str) -> str:
+    p = _TextExtract()
+    try:
+        p.feed(html)
+    except Exception:
+        return html
+    text = "".join(p.parts)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+async def _web_fetch(ctx: ToolContext, url: str, max_chars: int = 12000) -> str:
+    if urlparse(url).scheme not in ("http", "https"):
+        return "ERROR: only http(s) URLs are supported"
+    async with httpx.AsyncClient(follow_redirects=True, timeout=20, headers={"User-Agent": UA}) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+    ctype = resp.headers.get("content-type", "")
+    text = html_to_text(resp.text) if "html" in ctype else resp.text
+    return text[:max_chars]
+
+
+async def _web_search(ctx: ToolContext, query: str, max_results: int = 8) -> str:
+    async with httpx.AsyncClient(follow_redirects=True, timeout=20, headers={"User-Agent": UA}) as client:
+        resp = await client.get("https://lite.duckduckgo.com/lite/", params={"q": query})
+        resp.raise_for_status()
+    results: list[str] = []
+    for m in re.finditer(r'<a[^>]+href="[^"]*uddg=([^&"]+)[^"]*"[^>]*>(.*?)</a>', resp.text):
+        url = unquote(m.group(1))
+        title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if url.startswith("http") and title:
+            results.append(f"- {title} — {url}")
+        if len(results) >= max_results:
+            break
+    return "\n".join(results) or "no results (the search engine may be rate-limiting)"
+
+
+def _jailed(ctx: ToolContext, path: str) -> Path:
+    root = ctx.workspace.resolve()
+    p = (root / path).resolve()
+    if not p.is_relative_to(root):
+        raise ValueError(f"path escapes workspace: {path}")
+    return p
+
+
+async def _read_file(ctx: ToolContext, path: str, offset: int = 1, limit: int = 400) -> str:
+    p = _jailed(ctx, path)
+    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    start = max(0, offset - 1)
+    chunk = lines[start:start + limit]
+    if not chunk:
+        return "(empty range)"
+    return "\n".join(f"{start + i + 1}|{line}" for i, line in enumerate(chunk))
+
+
+async def _write_file(ctx: ToolContext, path: str, content: str) -> str:
+    p = _jailed(ctx, path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return f"wrote {len(content)} chars to {p.name}"
+
+
+async def _list_files(ctx: ToolContext, path: str = ".") -> str:
+    p = _jailed(ctx, path)
+    if not p.exists():
+        return f"no such path: {path}"
+    entries = sorted(p.iterdir())
+    if not entries:
+        return "(empty)"
+    return "\n".join(f"{e.name + '/' if e.is_dir() else e.name}" for e in entries)
+
+
+async def _run_shell(ctx: ToolContext, command: str, timeout_s: int = 60, workdir: str = ".") -> str:
+    cwd = _jailed(ctx, workdir)
+    proc = await asyncio.create_subprocess_shell(
+        command, cwd=cwd,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+    )
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return "ERROR: command timed out"
+    text = out.decode("utf-8", errors="replace")
+    return f"exit={proc.returncode}\n{text[:12000]}"
+
+
+async def _read_skill(ctx: ToolContext, name: str) -> str:
+    body = ctx.skills.get(name)
+    return body or f"no skill named '{name}' — pick one from the skill list in your system prompt"
+
+
+# ---------- registry ----------
+
+_OBJ_SCHEMA = {"type": "object", "properties": {}}
+
+
+class ToolRegistry:
+    """Assembled from live objects (skills / mcp manager / config flags); rebuild() refreshes in place."""
+
+    def __init__(self, ctx: ToolContext):
+        self.ctx = ctx
+        self.tools: list[Tool] = []
+
+    def rebuild(self) -> None:
+        self.tools = []
+        t = self.ctx.cfg.tools
+        self._add(Tool("read_skill", "Load the full instructions of an installed skill by name",
+                       {"type": "object",
+                        "properties": {"name": {"type": "string", "description": "skill name"}},
+                        "required": ["name"], "additionalProperties": False},
+                       _read_skill))
+        if t.web_fetch:
+            self._add(Tool("web_fetch", "Fetch an http(s) URL and return its text content",
+                           {"type": "object",
+                            "properties": {"url": {"type": "string"},
+                                           "max_chars": {"type": "integer", "default": 12000}},
+                            "required": ["url"], "additionalProperties": False},
+                           _web_fetch))
+        if t.web_search:
+            self._add(Tool("web_search", "Search the web (DuckDuckGo) and return title+URL results",
+                           {"type": "object",
+                            "properties": {"query": {"type": "string"},
+                                           "max_results": {"type": "integer", "default": 8}},
+                            "required": ["query"], "additionalProperties": False},
+                           _web_search))
+        if t.files:
+            self._add(Tool("read_file", "Read a text file inside the workspace (1-indexed lines)",
+                           {"type": "object",
+                            "properties": {"path": {"type": "string"},
+                                           "offset": {"type": "integer", "default": 1},
+                                           "limit": {"type": "integer", "default": 400}},
+                            "required": ["path"], "additionalProperties": False},
+                           _read_file))
+            self._add(Tool("write_file", "Create/overwrite a text file inside the workspace",
+                           {"type": "object",
+                            "properties": {"path": {"type": "string"},
+                                           "content": {"type": "string"}},
+                            "required": ["path", "content"], "additionalProperties": False},
+                           _write_file))
+            self._add(Tool("list_files", "List files/folders inside the workspace",
+                           {"type": "object",
+                            "properties": {"path": {"type": "string", "default": "."}},
+                            "additionalProperties": False},
+                           _list_files))
+        if t.shell:
+            self._add(Tool("run_shell", "Run a shell command inside the workspace (admin only)",
+                           {"type": "object",
+                            "properties": {"command": {"type": "string"},
+                                           "timeout_s": {"type": "integer", "default": 60},
+                                           "workdir": {"type": "string", "default": "."}},
+                            "required": ["command"], "additionalProperties": False},
+                           _run_shell, admin_only=True))
+        for schema, route in self.ctx.mcp.tool_defs():
+            name = schema["function"]["name"]
+            server, tool_name = route
+
+            async def handler(ctx: ToolContext, _server=server, _tool=tool_name, **kwargs) -> str:
+                return await ctx.mcp.call(_server, _tool, kwargs)
+
+            self._add(Tool(name, schema["function"]["description"],
+                           schema["function"]["parameters"], handler))
+
+    def _add(self, tool: Tool) -> None:
+        if any(t.name == tool.name for t in self.tools):
+            return
+        self.tools.append(tool)
+
+    def openai_schema(self) -> list[dict]:
+        return [{"type": "function",
+                 "function": {"name": t.name, "description": t.description,
+                              "parameters": t.parameters or _OBJ_SCHEMA}}
+                for t in self.tools]
+
+    async def dispatch(self, name: str, args: dict, is_admin: bool) -> str:
+        tool = next((t for t in self.tools if t.name == name), None)
+        if tool is None:
+            return f"ERROR: unknown tool '{name}'"
+        if tool.admin_only and not is_admin:
+            return "ERROR: this tool is admin-only"
+        try:
+            return str(await tool.handler(self.ctx, **args))
+        except TypeError as e:
+            return f"ERROR: bad arguments for {name}: {e}"
+        except Exception as e:
+            return f"ERROR: {type(e).__name__}: {e}"

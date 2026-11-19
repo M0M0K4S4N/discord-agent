@@ -1,0 +1,124 @@
+"""YAML config loading. Everything tunable lives in config.yaml + env vars."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are a helpful AI assistant living in a Discord server. "
+    "Be concise, friendly and direct."
+)
+
+
+@dataclass
+class DiscordCfg:
+    require_mention: bool = True
+    auto_thread: bool = True
+    message_content_intent: bool = True
+    allow_guilds: list[str] = field(default_factory=list)
+    allow_users: list[str] = field(default_factory=list)
+    admin_users: list[str] = field(default_factory=list)
+
+
+@dataclass
+class LLMCfg:
+    base_url: str = "http://localhost:20128/v1"
+    api_key: str = ""
+    model: str = "auto"
+    temperature: float | None = 0.7
+    max_tokens: int | None = None
+
+
+@dataclass
+class AgentCfg:
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    max_history: int = 40
+    max_tool_iterations: int = 8
+    tool_timeout_s: float = 90
+    max_tool_output_chars: int = 8000
+
+
+@dataclass
+class ToolsCfg:
+    web_fetch: bool = True
+    web_search: bool = True
+    files: bool = True
+    shell: bool = False
+
+
+@dataclass
+class IdentityCfg:
+    system_path: Path = Path("SYSTEM.md")
+    soul_path: Path = Path("SOUL.md")
+
+
+@dataclass
+class Config:
+    bot_token: str
+    discord: DiscordCfg
+    llm: LLMCfg
+    agent: AgentCfg
+    tools: ToolsCfg
+    identity: IdentityCfg
+    skills_dirs: list[Path]
+    mcp_servers: dict[str, dict]
+    workspace: Path
+
+
+def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
+    value = data.get(key) or {}
+    return value if isinstance(value, dict) else {}
+
+
+def _pick(cls: type, data: dict[str, Any]) -> dict[str, Any]:
+    """Keep only keys that match the dataclass fields (ignore unknown/extra keys)."""
+    fields = cls.__dataclass_fields__
+    return {k: v for k, v in data.items() if k in fields}
+
+
+def load_config(path: str | Path) -> Config:
+    path = Path(path)
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    root = path.parent
+
+    d_data = _section(data, "discord")
+    l_data = _section(data, "llm")
+    a_data = _section(data, "agent")
+    t_data = _section(data, "tools")
+
+    token = os.environ.get(str(d_data.get("token_env") or "DISCORD_BOT_TOKEN"), "").strip()
+    if not token:
+        raise SystemExit(
+            "bot token missing: set the env var named in discord.token_env "
+            "(default DISCORD_BOT_TOKEN). See .env.example"
+        )
+
+    api_key = ""
+    key_env = l_data.get("api_key_env")
+    if key_env:
+        api_key = os.environ.get(str(key_env), "").strip()
+
+    skills_dirs = [root / str(p) for p in (data.get("skills") or ["skills"])]
+    workspace = root / str(data.get("workspace") or "workspace")
+    mcp_servers = _section(data, "mcp").get("servers") or {}
+    i_data = _section(data, "identity")
+
+    return Config(
+        bot_token=token,
+        discord=DiscordCfg(**_pick(DiscordCfg, d_data)),
+        llm=LLMCfg(**_pick(LLMCfg, {**l_data, "api_key": api_key})),
+        agent=AgentCfg(**_pick(AgentCfg, a_data)),
+        tools=ToolsCfg(**_pick(ToolsCfg, t_data)),
+        identity=IdentityCfg(
+            system_path=root / str(i_data.get("system_file") or "SYSTEM.md"),
+            soul_path=root / str(i_data.get("soul_file") or "SOUL.md"),
+        ),
+        skills_dirs=skills_dirs,
+        mcp_servers=mcp_servers,
+        workspace=workspace,
+    )
