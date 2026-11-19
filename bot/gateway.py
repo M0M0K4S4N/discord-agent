@@ -42,6 +42,26 @@ def _looks_like_image(att) -> bool:
     return att.filename.lower().endswith(tuple(IMAGE_EXTS))
 
 
+async def _referenced_context(message, target) -> str:
+    """When the user replies to another message, expose it as context."""
+    ref = message.reference
+    if ref is None:
+        return ""
+    ref_msg = ref.cached_message
+    if ref_msg is None and ref.message_id:
+        try:
+            ref_msg = await target.fetch_message(ref.message_id)
+        except discord.HTTPException:
+            return ""
+    if ref_msg is None:
+        return ""
+    body = (getattr(ref_msg, "content", "") or "(no text)").strip().replace("\n", " ")[:200]
+    if not body:
+        return ""
+    author = getattr(getattr(ref_msg, "author", None), "display_name", "unknown")
+    return f"[replying to {author}: {body}]\n"
+
+
 async def build_message_payload(text: str, attachments, max_image_mb: int, max_images: int):
     """Return OpenAI message content: a string, or multimodal parts with base64 images."""
     notes: list[str] = []
@@ -169,6 +189,7 @@ class AgentBot(discord.Client):
         if target is None:
             return
         text = self._clean(message.content)
+        text = await _referenced_context(message, target) + text
         has_attachments = bool(message.attachments)
         if not text.strip() and not has_attachments:
             return
