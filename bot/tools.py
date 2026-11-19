@@ -156,6 +156,26 @@ async def _read_skill(ctx: ToolContext, name: str) -> str:
     return body or f"no skill named '{name}' — pick one from the skill list in your system prompt"
 
 
+# ---------- long-term memory ----------
+
+def _memory_path(ctx: ToolContext) -> Path:
+    return ctx.workspace / ctx.cfg.memory.file
+
+
+async def _memory_read(ctx: ToolContext) -> str:
+    p = _memory_path(ctx)
+    if not p.exists():
+        return "(memory is empty — nothing saved yet)"
+    return p.read_text(encoding="utf-8", errors="replace")[:20000]
+
+
+async def _memory_write(ctx: ToolContext, content: str) -> str:
+    p = _memory_path(ctx)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return f"memory saved ({len(content)} chars)"
+
+
 # ---------- registry ----------
 
 _OBJ_SCHEMA = {"type": "object", "properties": {}}
@@ -171,6 +191,16 @@ class ToolRegistry:
     def rebuild(self) -> None:
         self.tools = []
         t = self.ctx.cfg.tools
+        m = self.ctx.cfg.memory
+        if m.enabled:
+            self._add(Tool("memory_read", "Read your long-term memory file (durable facts, shared across all conversations)",
+                           {"type": "object", "properties": {}, "additionalProperties": False},
+                           _memory_read))
+            self._add(Tool("memory_write", "Overwrite your long-term memory file. Read it first, then write the FULL updated content.",
+                           {"type": "object",
+                            "properties": {"content": {"type": "string"}},
+                            "required": ["content"], "additionalProperties": False},
+                           _memory_write))
         self._add(Tool("read_skill", "Load the full instructions of an installed skill by name",
                        {"type": "object",
                         "properties": {"name": {"type": "string", "description": "skill name"}},

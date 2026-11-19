@@ -58,6 +58,13 @@ class IdentityCfg:
 
 
 @dataclass
+class MemoryCfg:
+    enabled: bool = True
+    file: str = "MEMORY.md"  # relative to workspace
+    max_prompt_chars: int = 4000
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -65,6 +72,7 @@ class Config:
     agent: AgentCfg
     tools: ToolsCfg
     identity: IdentityCfg
+    memory: MemoryCfg
     skills_dirs: list[Path]
     mcp_servers: dict[str, dict]
     workspace: Path
@@ -107,6 +115,7 @@ def load_config(path: str | Path) -> Config:
     workspace = root / str(data.get("workspace") or "workspace")
     mcp_servers = _section(data, "mcp").get("servers") or {}
     i_data = _section(data, "identity")
+    mem_data = _section(data, "memory")
 
     return Config(
         bot_token=token,
@@ -118,6 +127,7 @@ def load_config(path: str | Path) -> Config:
             system_path=root / str(i_data.get("system_file") or "SYSTEM.md"),
             soul_path=root / str(i_data.get("soul_file") or "SOUL.md"),
         ),
+        memory=MemoryCfg(**_pick(MemoryCfg, mem_data)),
         skills_dirs=skills_dirs,
         mcp_servers=mcp_servers,
         workspace=workspace,

@@ -2,7 +2,7 @@ import asyncio
 from pathlib import Path
 
 from bot.agent import Agent
-from bot.config import AgentCfg, Config, DiscordCfg, IdentityCfg, LLMCfg, ToolsCfg
+from bot.config import AgentCfg, Config, DiscordCfg, IdentityCfg, LLMCfg, MemoryCfg, ToolsCfg
 from bot.llm import LLMResult, ToolCall
 from bot.mcp_bridge import MCPManager
 from bot.skills import SkillRegistry
@@ -30,6 +30,7 @@ def make_setup(tmp_path, agent_cfg: AgentCfg | None = None):
         bot_token="x", discord=DiscordCfg(), llm=LLMCfg(),
         agent=agent_cfg or AgentCfg(), tools=ToolsCfg(),
         identity=IdentityCfg(tmp_path / "SYSTEM.md", tmp_path / "SOUL.md"),
+        memory=MemoryCfg(),
         skills_dirs=[skills_dir], mcp_servers={}, workspace=tmp_path / "ws",
     )
     registry = ToolRegistry(

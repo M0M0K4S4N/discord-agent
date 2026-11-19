@@ -49,6 +49,21 @@ class Agent:
         )
         if soul.strip():
             prompt += f"\n\n# Who you are (soul)\n{soul.strip()}"
+
+        mem = self.registry.ctx.cfg.memory
+        if mem.enabled:
+            path = self.registry.ctx.workspace / mem.file
+            text = ""
+            if path.exists():
+                text = path.read_text(encoding="utf-8", errors="replace").strip()
+            if text:
+                shown = text[: mem.max_prompt_chars]
+                more = "\n(truncated — use memory_read for the full file)" if len(text) > len(shown) else ""
+                prompt += (f"\n\n# Long-term memory (shared across all conversations)\n{shown}{more}\n"
+                           "Update it with memory_write when you learn durable facts or preferences; keep it compact.")
+            else:
+                prompt += ("\n\n# Long-term memory (shared across all conversations)\n"
+                           "(empty — use memory_write to save durable facts or preferences; keep it compact)")
         return prompt
 
     async def run(self, session_key: str, user_text: str, is_admin: bool = False) -> str:

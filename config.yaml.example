@@ -27,6 +27,11 @@ identity:
   system_file: SYSTEM.md  # optional; a present file replaces agent.system_prompt
   soul_file: SOUL.md      # optional persona; appended as "# Who you are (soul)"
 
+memory:
+  enabled: true
+  file: MEMORY.md         # inside workspace; agent edits it via memory_read/memory_write
+  max_prompt_chars: 4000  # how much memory is injected into the system prompt
+
 tools:
   web_fetch: true
   web_search: true
