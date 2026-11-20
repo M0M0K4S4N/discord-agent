@@ -55,6 +55,8 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("compression", "context_length", "int", "Context window (tokens)"),
     ("compression", "protect_last_n", "int", "Messages kept verbatim"),
     ("compression", "max_summary_input_chars", "int", "Summarizer input cap (chars)"),
+    ("catchup", "enabled", "bool", "Catch-up digest (needs history + restart)"),
+    ("catchup", "max_per_channel", "int", "Catch-up max missed msgs/channel"),
     ("webui", "enabled", "bool", "Web UI (restart to apply)"),
     ("webui", "host", "str", "Web UI host (restart to apply)"),
     ("webui", "port", "int", "Web UI port (restart to apply)"),
@@ -216,6 +218,7 @@ const SECTIONS = {
   stats:       {icon:'\\u{1F4CA}', title:'Stats',        desc:'Usage counters'},
   history:     {icon:'\\u{1F5C2}\\u{FE0F}', title:'History',  desc:'Permanent log + /search'},
   compression: {icon:'\\u{1F4E6}', title:'Compression',  desc:'Auto context compaction'},
+  catchup:     {icon:'📬', title:'Catch-up',     desc:'Digest messages sent while offline'},
   webui:       {icon:'\\u{1F310}', title:'Web UI',       desc:'This dashboard (restart to apply)'},
 };
 const TABS = {

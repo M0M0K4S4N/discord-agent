@@ -32,6 +32,11 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
 END;
 CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS catchup_progress (
+    session_key TEXT PRIMARY KEY,
+    last_message_id TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -68,7 +73,7 @@ class History:
             self._conn = conn
         return self._conn
 
-    def append(self, session_key: str, role: str, content) -> None:
+    def append(self, session_key: str, role: str, content, ts: float | None = None) -> None:
         conn = self._connect()
         if conn is None:
             return
@@ -77,7 +82,7 @@ class History:
             return
         conn.execute(
             "INSERT INTO messages (session_key, role, content, ts) VALUES (?, ?, ?, ?)",
-            (session_key, role, text, time.time()),
+            (session_key, role, text, ts if ts is not None else time.time()),
         )
         conn.commit()
 
@@ -116,6 +121,36 @@ class History:
         if conn is None:
             return 0
         return int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+
+    def replied_sessions(self) -> set[str]:
+        """Channel keys the assistant has ever replied in (catch-up scope)."""
+        conn = self._connect()
+        if conn is None:
+            return set()
+        rows = conn.execute(
+            "SELECT DISTINCT session_key FROM messages WHERE role = 'assistant'").fetchall()
+        return {r[0] for r in rows}
+
+    def catchup_last(self, session_key: str) -> str | None:
+        conn = self._connect()
+        if conn is None:
+            return None
+        row = conn.execute(
+            "SELECT last_message_id FROM catchup_progress WHERE session_key = ?",
+            (str(session_key),)).fetchone()
+        return row[0] if row else None
+
+    def catchup_set(self, session_key: str, last_message_id: str) -> None:
+        conn = self._connect()
+        if conn is None:
+            return
+        conn.execute(
+            "INSERT INTO catchup_progress (session_key, last_message_id, updated_at) "
+            "VALUES (?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET "
+            "last_message_id = excluded.last_message_id, updated_at = excluded.updated_at",
+            (str(session_key), str(last_message_id), time.time()),
+        )
+        conn.commit()
 
     def migrate_json_sessions(self, state_dir: Path) -> int:
         """Import legacy state/<key>.json sessions once (tracked in history_meta)."""

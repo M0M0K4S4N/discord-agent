@@ -10,6 +10,7 @@ import discord
 from discord import app_commands
 
 from .agent import Agent
+from .catchup import LIVE_SEEN_LIMIT, CatchupRunner
 from .config import Config, load_config
 from .mcp_bridge import MCPManager
 from .skills import SkillRegistry
@@ -100,6 +101,8 @@ class AgentBot(discord.Client):
         self.mcp = mcp
         self.tree = app_commands.CommandTree(self)
         self.webui: WebUI | None = None
+        self.catchup = CatchupRunner(self)
+        self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
         self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
@@ -119,6 +122,10 @@ class AgentBot(discord.Client):
         else:
             await self.tree.sync()
         log.info("slash commands synced")
+
+    async def on_ready(self) -> None:
+        log.info("connected as %s", self.user)
+        self.catchup.start()  # once per process; run() checks the config
 
     async def close(self) -> None:
         if self.webui is not None:
@@ -229,6 +236,9 @@ class AgentBot(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or self.user is None:
             return
+        self._live_seen.add(message.id)
+        if len(self._live_seen) > LIVE_SEEN_LIMIT:
+            self._live_seen.clear()  # session-lifetime guard, restarts reset it
         if self._user_allow and message.author.id not in self._user_allow:
             return
         target = await self._route(message)
