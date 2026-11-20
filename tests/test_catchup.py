@@ -73,8 +73,10 @@ def _gateway(hist, *, enabled=True, cap=50, guilds=(), allow=(), live=()):
         return None
 
     gw = SimpleNamespace(
-        bot=SimpleNamespace(user=SimpleNamespace(id=BOT_ID), guilds=list(guilds),
-                            get_channel=lambda cid: None, fetch_channel=fetch_channel),
+        user=SimpleNamespace(id=BOT_ID),
+        guilds=list(guilds),
+        get_channel=lambda cid: None,
+        fetch_channel=fetch_channel,
         cfg=SimpleNamespace(catchup=SimpleNamespace(enabled=enabled, max_per_channel=cap)),
         agent=SimpleNamespace(history=hist, run=run),
         _user_allow=set(allow),

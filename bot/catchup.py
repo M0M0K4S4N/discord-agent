@@ -126,12 +126,13 @@ class CatchupRunner:
     # -- channel discovery ------------------------------------------------
     async def _channels(self) -> list[tuple[Any, str]]:
         """(channel, scope) pairs to scan. Guild channels are mention-only;
-        threads and DMs the bot ever replied in are read fully."""
+        threads and DMs the bot ever replied in are read fully.
+        The gateway IS the discord client (AgentBot)."""
         hist = self._history()
         replied = hist.replied_sessions()
         out: list[tuple[Any, str]] = []
-        bot = self.g.bot
-        for guild in bot.guilds:
+        client = self.g
+        for guild in client.guilds:
             me = guild.me
             for ch in guild.text_channels:
                 perms = ch.permissions_for(me)
@@ -148,7 +149,7 @@ class CatchupRunner:
             if not key.isdigit() or int(key) in covered:
                 continue
             try:
-                ch = await bot.fetch_channel(int(key))
+                ch = await client.fetch_channel(int(key))
             except discord.HTTPException:
                 continue
             if isinstance(ch, (discord.DMChannel, discord.Thread)):
@@ -168,7 +169,7 @@ class CatchupRunner:
                 hist.catchup_set(key, str(seed))
             return  # first run: never replay history retroactively
 
-        bot_id = self.g.bot.user.id
+        bot_id = self.g.user.id
         fetched: list[Any] = []
         async for m in channel.history(
             limit=cfg.max_per_channel + 1,
