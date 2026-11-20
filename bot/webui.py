@@ -46,6 +46,8 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("sessions", "dir", "str", "Sessions dir"),
     ("stats", "enabled", "bool", "Usage stats"),
     ("stats", "dir", "str", "Stats dir"),
+    ("history", "enabled", "bool", "History log (/search)"),
+    ("history", "db", "str", "History SQLite path"),
     ("webui", "enabled", "bool", "Web UI (restart to apply)"),
     ("webui", "host", "str", "Web UI host (restart to apply)"),
     ("webui", "port", "int", "Web UI port (restart to apply)"),

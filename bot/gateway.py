@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import time
 
 import discord
 from discord import app_commands
@@ -157,6 +158,29 @@ class AgentBot(discord.Client):
             text = (s.render(self.cfg.llm.model, current=str(interaction.channel_id))
                     if s is not None else "_stats disabled_")
             await interaction.response.send_message(text, ephemeral=True)
+
+        @self.tree.command(name="search", description="Search past conversation history (admin)")
+        @app_commands.describe(query="Text to search for across all channels")
+        async def search_cmd(interaction: discord.Interaction, query: str):
+            if not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "admin only — add your user id to `discord.admin_users` in config.yaml",
+                    ephemeral=True)
+                return
+            hist = self.agent.history
+            if hist is None:
+                await interaction.response.send_message("_history disabled_", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            results = hist.search(query, limit=8)
+            if not results:
+                await interaction.followup.send("no matches", ephemeral=True)
+                return
+            lines = []
+            for r in results:
+                when = time.strftime("%m-%d %H:%M", time.localtime(r["ts"]))
+                lines.append(f"`#{r['session_key']}` {when} **{r['role']}**: {r['snippet'][:200]}")
+            await interaction.followup.send("\n".join(lines)[:1800], ephemeral=True)
 
         @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
         async def reload_cmd(interaction: discord.Interaction):

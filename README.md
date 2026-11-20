@@ -10,9 +10,11 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Memory** — `workspace/MEMORY.md` edited by the agent via `memory_read`/`memory_write`; injected into the system prompt each turn
 - **Vision** — image attachments are sent to the model as base64 parts (needs a vision-capable model)
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
+- **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
 - **Usage stats** — `/stats` shows messages/replies/LLM calls/tokens/tool calls since startup (admin)
 
-No database, no queue: sessions are plain JSON files, memory is a markdown file.
+No queue, no server: sessions are plain JSON files, memory is a markdown file, and the only
+database is the optional single-file SQLite history log.
 
 ## Quick start
 
@@ -89,6 +91,19 @@ With `sessions.enabled: true` each channel's history is written to `state/<chann
 every reply and restored when the bot restarts (or when a new session starts after a gap).
 `/reset` deletes the file too. History is still capped in memory by `agent.max_history`.
 
+## History & search
+
+On top of the working session, every message (user, assistant, tool calls and
+outputs) is appended to a permanent SQLite log (`history.db`, SQLite + FTS5 —
+stdlib only). It survives `/reset` and restarts, and is never trimmed.
+
+- `/search <text> (admin)` runs a full-text query across **all** channels and
+  returns snippets with channel, role and timestamp.
+- Query tokens are quoted before hitting FTS5, so user input can't inject
+  operators; legacy `state/<channel>.json` sessions are imported once on first
+  start (tracked in `history_meta`, never double-imported).
+- Set `history.enabled: false` to turn it off entirely.
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
@@ -116,6 +131,7 @@ Optional local config editor (`webui.enabled: true` in config.yaml, default off)
 - `/skills` — list installed skills
 - `/tools` — list available tools (🔒 = admin-only)
 - `/stats` — usage since startup: messages, replies, tokens, tool calls (admin)
+- `/search <text>` — full-text search across all channels' history (admin)
 - `/reset` — clear this channel's conversation memory (RAM + `state/` file)
 - `/reload` — re-read config.yaml, skills and MCP servers (admin)
 

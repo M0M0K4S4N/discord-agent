@@ -40,6 +40,10 @@ stats:
   enabled: true           # per-channel usage counters shown by /stats
   dir: state/stats        # relative to this config file; one JSON per channel, survives restarts
 
+history:
+  enabled: true           # permanent SQLite log of every message, searchable with /search
+  db: state/history.db    # relative to this config file; survives /reset and restarts
+
 webui:
   enabled: false          # local web UI for editing config (form + raw)
   host: 127.0.0.1         # keep loopback unless you also set a token

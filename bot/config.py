@@ -87,6 +87,12 @@ class WebUICfg:
 
 
 @dataclass
+class HistoryCfg:
+    enabled: bool = True
+    db: str = "state/history.db"  # relative to config root; SQLite + FTS5 log for /search
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -103,6 +109,8 @@ class Config:
     skills_dirs: list[Path]
     mcp_servers: dict[str, dict]
     workspace: Path
+    config_root: Path = Path(".")
+    history: HistoryCfg = field(default_factory=HistoryCfg)
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -146,6 +154,7 @@ def load_config(path: str | Path) -> Config:
     sess = SessionsCfg(**_pick(SessionsCfg, _section(data, "sessions")))
     st = StatsCfg(**_pick(StatsCfg, _section(data, "stats")))
     wui = WebUICfg(**_pick(WebUICfg, _section(data, "webui")))
+    hist = HistoryCfg(**_pick(HistoryCfg, _section(data, "history")))
 
     return Config(
         bot_token=token,
@@ -166,4 +175,6 @@ def load_config(path: str | Path) -> Config:
         skills_dirs=skills_dirs,
         mcp_servers=mcp_servers,
         workspace=workspace,
+        config_root=root,
+        history=hist,
     )

@@ -10,6 +10,7 @@ from pathlib import Path
 from bot.agent import Agent
 from bot.config import load_config
 from bot.gateway import AgentBot
+from bot.history import History
 from bot.identity import IdentityStore
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
@@ -51,8 +52,13 @@ def main() -> None:
     state_dir = cfg.state_dir if cfg.sessions.enabled else None
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
+    history = History(cfg.config_root / cfg.history.db if cfg.history.enabled else None)
+    if state_dir is not None and cfg.history.enabled:
+        n_hist = history.migrate_json_sessions(state_dir)
+        if n_hist:
+            log.info("history: imported %d messages from legacy session files", n_hist)
     agent = Agent(cfg.agent, llm, skills, registry, identity=identity, state_dir=state_dir,
-                  stats=stats)
+                  stats=stats, history=history)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
     log.info(

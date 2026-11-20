@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from .config import AgentCfg
+from .history import History
 from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
 from .skills import SkillRegistry
@@ -20,7 +21,7 @@ log = logging.getLogger("agent")
 class Agent:
     def __init__(self, cfg: AgentCfg, llm: LLMClient, skills: SkillRegistry, registry: ToolRegistry,
                  identity: IdentityStore | None = None, state_dir: Path | None = None,
-                 stats: "Stats | None" = None):
+                 stats: "Stats | None" = None, history: "History | None" = None):
         self.cfg = cfg
         self.llm = llm
         self.skills = skills
@@ -28,6 +29,7 @@ class Agent:
         self.identity = identity
         self.state_dir = state_dir  # None = sessions are memory-only
         self.stats = stats
+        self.history = history  # None = no permanent log
         self.sessions: dict[str, list[dict]] = {}
         self._restored: set[str] = set()
 
@@ -60,6 +62,16 @@ class Agent:
             return
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(self.sessions[key], ensure_ascii=False), encoding="utf-8")
+
+    def _log_msg(self, key: str, m: dict) -> None:
+        """Append one conversation message to the permanent history log (if enabled)."""
+        if self.history is None:
+            return
+        content = m.get("content")
+        if m.get("tool_calls"):
+            names = ", ".join(t["function"]["name"] for t in m["tool_calls"])
+            content = f"{content or ''}\n[tool calls: {names}]"
+        self.history.append(key, m.get("role", ""), content)
 
     def reset(self, key: str) -> None:
         self.sessions.pop(key, None)
@@ -120,6 +132,7 @@ class Agent:
         else:
             msgs.insert(0, {"role": "system", "content": sys_prompt})
         msgs.append({"role": "user", "content": user_text})
+        self._log_msg(session_key, msgs[-1])
         self._trim(msgs)
         tools = self.registry.openai_schema()
 
@@ -131,20 +144,25 @@ class Agent:
             if not result.tool_calls:
                 reply = result.content.strip()
                 msgs.append({"role": "assistant", "content": reply})
+                self._log_msg(session_key, msgs[-1])
                 self._trim(msgs)
                 self._save(session_key)
                 if cs is not None:
                     cs.replies += 1
                     self.stats.save(session_key)
                 return reply or "(empty reply)"
-            msgs.append(self._assistant_tool_msg(result))
+            am = self._assistant_tool_msg(result)
+            msgs.append(am)
+            self._log_msg(session_key, am)
             for tc in result.tool_calls:
                 log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
                 out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
                 if cs is not None:
                     cs.tool(tc.name)
-                msgs.append({"role": "tool", "tool_call_id": tc.id,
-                             "content": out[: self.cfg.max_tool_output_chars]})
+                tool_msg = {"role": "tool", "tool_call_id": tc.id,
+                            "content": out[: self.cfg.max_tool_output_chars]}
+                msgs.append(tool_msg)
+                self._log_msg(session_key, tool_msg)
         self._save(session_key)
         if cs is not None:
             self.stats.save(session_key)
