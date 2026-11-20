@@ -73,6 +73,12 @@ class SessionsCfg:
 
 
 @dataclass
+class StatsCfg:
+    enabled: bool = True
+    dir: str = "state/stats"  # relative to config root; one JSON file per channel
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -83,6 +89,8 @@ class Config:
     memory: MemoryCfg
     sessions: SessionsCfg
     state_dir: Path
+    stats: StatsCfg
+    stats_dir: Path
     skills_dirs: list[Path]
     mcp_servers: dict[str, dict]
     workspace: Path
@@ -127,6 +135,7 @@ def load_config(path: str | Path) -> Config:
     i_data = _section(data, "identity")
     mem_data = _section(data, "memory")
     sess = SessionsCfg(**_pick(SessionsCfg, _section(data, "sessions")))
+    st = StatsCfg(**_pick(StatsCfg, _section(data, "stats")))
 
     return Config(
         bot_token=token,
@@ -141,6 +150,8 @@ def load_config(path: str | Path) -> Config:
         memory=MemoryCfg(**_pick(MemoryCfg, mem_data)),
         sessions=sess,
         state_dir=root / sess.dir,
+        stats=st,
+        stats_dir=root / st.dir,
         skills_dirs=skills_dirs,
         mcp_servers=mcp_servers,
         workspace=workspace,

@@ -147,7 +147,8 @@ class AgentBot(discord.Client):
                     ephemeral=True)
                 return
             s = self.agent.stats
-            text = s.render(self.cfg.llm.model) if s is not None else "_stats disabled_"
+            text = (s.render(self.cfg.llm.model, current=str(interaction.channel_id))
+                    if s is not None else "_stats disabled_")
             await interaction.response.send_message(text, ephemeral=True)
 
         @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")

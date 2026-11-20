@@ -36,6 +36,10 @@ sessions:
   enabled: true           # persist per-channel history to disk (survives restarts)
   dir: state              # relative to this config file; /reset clears both memory and disk
 
+stats:
+  enabled: true           # per-channel usage counters shown by /stats
+  dir: state/stats        # relative to this config file; one JSON per channel, survives restarts
+
 tools:
   web_fetch: true
   web_search: true

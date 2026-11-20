@@ -47,7 +47,7 @@ def main() -> None:
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills, mcp=mcp))
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
-    stats = Stats()
+    stats = Stats(cfg.stats_dir if cfg.stats.enabled else None)
     state_dir = cfg.state_dir if cfg.sessions.enabled else None
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
