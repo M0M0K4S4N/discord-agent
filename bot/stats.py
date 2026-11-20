@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import platform
 import time
 from collections import Counter
 from dataclasses import dataclass, field
+
+
+def _ram_mb() -> float:
+    """Peak RSS of this process, in MB (stdlib only: resource module)."""
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # ru_maxrss is bytes on macOS, KiB on Linux
+        scale = 1024 * 1024 if platform.system() == "Darwin" else 1024
+        return rss / scale
+    except Exception:
+        return 0.0
 
 
 @dataclass
@@ -36,8 +49,13 @@ class Stats:
     def render(self, model: str = "?") -> str:
         tools = ", ".join(f"{n} ×{c}" for n, c in self.tool_calls.most_common()) or "none"
         return (
-            f"uptime {self.uptime()} | model `{model}`\n"
+            f"uptime {self.uptime()} | model `{model}` | ram {self._ram_cache()} MB (peak)\n"
             f"messages {self.messages} | replies {self.replies} | errors {self.errors}\n"
             f"llm calls {self.llm_calls} | tokens in {self.prompt_tokens:,} / out {self.completion_tokens:,}\n"
             f"tools: {tools}"
         )
+
+    @staticmethod
+    def _ram_cache() -> str:
+        v = _ram_mb()
+        return f"{v:.1f}" if v else "?"

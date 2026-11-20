@@ -27,6 +27,7 @@ def test_stats_counters(tmp_path):
     text = stats.render("test-model")
     assert "messages 1" in text and "llm calls 2" in text
     assert "read_skill ×1" in text and "test-model" in text
+    assert "ram " in text and "(peak)" in text
 
 
 def test_stats_none_is_safe(tmp_path):
