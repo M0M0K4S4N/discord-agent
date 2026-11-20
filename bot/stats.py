@@ -38,6 +38,7 @@ class ChannelStats:
     replies: int = 0
     errors: int = 0
     llm_calls: int = 0
+    compactions: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     tool_calls: Counter = field(default_factory=Counter)
@@ -58,6 +59,7 @@ class ChannelStats:
         self.replies += other.replies
         self.errors += other.errors
         self.llm_calls += other.llm_calls
+        self.compactions += other.compactions
         self.prompt_tokens += other.prompt_tokens
         self.completion_tokens += other.completion_tokens
         self.tool_calls.update(other.tool_calls)
@@ -67,7 +69,8 @@ class ChannelStats:
     def to_json(self) -> dict:
         return {
             "messages": self.messages, "replies": self.replies, "errors": self.errors,
-            "llm_calls": self.llm_calls, "prompt_tokens": self.prompt_tokens,
+            "llm_calls": self.llm_calls, "compactions": self.compactions,
+            "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "tool_calls": dict(self.tool_calls),
             "first_seen": self.first_seen, "updated_at": self.updated_at,
@@ -80,6 +83,7 @@ class ChannelStats:
             replies=int(data.get("replies", 0)),
             errors=int(data.get("errors", 0)),
             llm_calls=int(data.get("llm_calls", 0)),
+            compactions=int(data.get("compactions", 0)),
             prompt_tokens=int(data.get("prompt_tokens", 0)),
             completion_tokens=int(data.get("completion_tokens", 0)),
             tool_calls=Counter(data.get("tool_calls") or {}),
@@ -145,13 +149,13 @@ class Stats:
             tools = ", ".join(f"{n} ×{c}" for n, c in cs.tool_calls.most_common()) or "none"
             lines += [
                 f"this channel: messages {cs.messages} | replies {cs.replies} | errors {cs.errors}",
-                f"llm calls {cs.llm_calls} | tokens in {cs.prompt_tokens:,} / out {cs.completion_tokens:,}",
+                f"llm calls {cs.llm_calls} | compactions {cs.compactions} | tokens in {cs.prompt_tokens:,} / out {cs.completion_tokens:,}",
                 f"tools: {tools}",
             ]
         t = self.totals()
         lines.append(
             f"all channels ({self.channel_count()}): messages {t.messages} | replies {t.replies} | "
-            f"errors {t.errors} | llm calls {t.llm_calls} | "
+            f"errors {t.errors} | llm calls {t.llm_calls} | compactions {t.compactions} | "
             f"tokens in {t.prompt_tokens:,} / out {t.completion_tokens:,}")
         return "\n".join(lines)
 

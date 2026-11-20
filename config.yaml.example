@@ -41,8 +41,15 @@ stats:
   dir: state/stats        # relative to this config file; one JSON per channel, survives restarts
 
 history:
-  enabled: true           # permanent SQLite log of every message, searchable with /search
-  db: state/history.db    # relative to this config file; survives /reset and restarts
+  enabled: true              # permanent SQLite log for /search — survives /reset and restarts
+  db: state/history.db
+
+compression:
+  enabled: true              # fold old messages into a summary when the prompt gets big
+  threshold: 0.5             # compact when prompt tokens >= threshold * context_length
+  context_length: 128000     # set to the real context window of your model/endpoint
+  protect_last_n: 20         # recent messages always kept verbatim
+  max_summary_input_chars: 100000  # cap on what the summarizer sees (per compaction)
 
 webui:
   enabled: false          # local web UI for editing config (form + raw)

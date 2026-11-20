@@ -182,6 +182,20 @@ class AgentBot(discord.Client):
                 lines.append(f"`#{r['session_key']}` {when} **{r['role']}**: {r['snippet'][:200]}")
             await interaction.followup.send("\n".join(lines)[:1800], ephemeral=True)
 
+        @self.tree.command(name="compact", description="Compress this channel's history into a summary (admin)")
+        async def compact_cmd(interaction: discord.Interaction):
+            if not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "admin only — add your user id to `discord.admin_users` in config.yaml",
+                    ephemeral=True)
+                return
+            if self.agent.compression is None:
+                await interaction.response.send_message("_compression disabled_", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            text = await self.agent.compact_now(str(interaction.channel_id))
+            await interaction.followup.send(text, ephemeral=True)
+
         @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
         async def reload_cmd(interaction: discord.Interaction):
             if not self._is_admin(interaction.user.id):

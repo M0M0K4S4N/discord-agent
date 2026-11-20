@@ -7,8 +7,8 @@ import logging
 import re
 from pathlib import Path
 
-from .config import AgentCfg
-from .history import History
+from .config import AgentCfg, CompressionCfg
+from .history import History, flatten_content
 from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
 from .skills import SkillRegistry
@@ -17,11 +17,23 @@ from .tools import ToolRegistry
 
 log = logging.getLogger("agent")
 
+COMPACTION_MARKER = "[CONTEXT SUMMARY — older conversation folded into this summary]"
+_SUMMARY_INSTR = (
+    "Summarize the following slice of a conversation so an assistant can continue "
+    "seamlessly without seeing it. Use short sections: Goal, Constraints, Progress, "
+    "Key Decisions, In Progress / Blocked, Critical Context. Keep concrete identifiers "
+    "verbatim (paths, commands, numbers, ids, error strings) and preserve user requests "
+    "as exactly as possible. If a previous summary is provided, update it in place "
+    "(move finished items to Progress, drop obsolete detail) instead of starting over. "
+    "Replace any credentials with [REDACTED]."
+)
+
 
 class Agent:
     def __init__(self, cfg: AgentCfg, llm: LLMClient, skills: SkillRegistry, registry: ToolRegistry,
                  identity: IdentityStore | None = None, state_dir: Path | None = None,
-                 stats: "Stats | None" = None, history: "History | None" = None):
+                 stats: "Stats | None" = None, history: "History | None" = None,
+                 compression: "CompressionCfg | None" = None):
         self.cfg = cfg
         self.llm = llm
         self.skills = skills
@@ -30,8 +42,10 @@ class Agent:
         self.state_dir = state_dir  # None = sessions are memory-only
         self.stats = stats
         self.history = history  # None = no permanent log
+        self.compression = compression  # None = no auto-compaction
         self.sessions: dict[str, list[dict]] = {}
         self._restored: set[str] = set()
+        self._last_usage: dict[str, int] = {}  # real prompt tokens from the last LLM call
 
     @staticmethod
     def _safe_key(key: str) -> str:
@@ -68,10 +82,131 @@ class Agent:
         if self.history is None:
             return
         content = m.get("content")
+        if isinstance(content, list):
+            content = flatten_content(content)
         if m.get("tool_calls"):
             names = ", ".join(t["function"]["name"] for t in m["tool_calls"])
             content = f"{content or ''}\n[tool calls: {names}]"
         self.history.append(key, m.get("role", ""), content)
+
+    # ---- context compaction --------------------------------------------------
+
+    @staticmethod
+    def _estimate_tokens(msgs: list[dict]) -> int:
+        """Rough chars/4 estimate, used until the first real usage arrives."""
+        chars = 0
+        for m in msgs:
+            c = m.get("content")
+            chars += len(c) if isinstance(c, str) else len(flatten_content(c))
+        return chars // 4
+
+    @staticmethod
+    def _dump_msg(m: dict) -> str:
+        c = m.get("content")
+        text = c if isinstance(c, str) else flatten_content(c)
+        if m.get("tool_calls"):
+            names = ", ".join(t["function"]["name"] for t in m["tool_calls"])
+            text = f"{text or ''}\n[tool calls: {names}]"
+        return f'{m.get("role")}: {text}'
+
+    async def _maybe_compact(self, key: str, msgs: list[dict]) -> None:
+        """Fire the compactor once the prompt passes threshold * context_length.
+
+        Prefers the real prompt-token count reported by the API on the previous
+        call; falls back to a chars/4 estimate for the first turn.
+        """
+        cfg = self.compression
+        if len(msgs) < 6:
+            return
+        usage = self._last_usage.get(key) or self._estimate_tokens(msgs)
+        if usage < cfg.threshold * cfg.context_length:
+            return
+        await self._compact(key, msgs)
+
+    async def _compact(self, key: str, msgs: list[dict]) -> bool:
+        """Fold the middle of the conversation into one cumulative summary.
+
+        Keeps: the system prompt, the opening user/assistant exchange, a
+        verbatim tail of >= `protect_last_n` messages (a tool-call group is
+        never split, and at least one real user message survives) and a single
+        summary message that is *updated* on every subsequent compaction.
+        """
+        cfg = self.compression
+        before = len(msgs)
+        rest = list(msgs)
+        keep_head: list[dict] = []
+        if rest and rest[0].get("role") == "system":
+            keep_head.append(rest.pop(0))
+        if (len(rest) >= 2 and rest[0].get("role") == "user" and rest[1].get("role") == "assistant"
+                and not (isinstance(rest[0].get("content"), str)
+                         and rest[0]["content"].startswith(COMPACTION_MARKER))):
+            keep_head += rest[:2]
+            rest = rest[2:]
+        cut = max(0, len(rest) - max(int(cfg.protect_last_n), 4))
+        while cut < len(rest) and rest[cut].get("role") == "tool":
+            cut += 1  # keep orphan tool results together with their group
+        if not any(m.get("role") == "user" for m in rest[cut:]):
+            users = [i for i, m in enumerate(rest) if m.get("role") == "user"]
+            if users:
+                cut = users[-1]
+        middle, tail = rest[:cut], rest[cut:]
+        if not middle:
+            return False
+
+        # pull out the previous cumulative summary so it is updated, not duplicated
+        prev = ""
+        folded: list[dict] = []
+        for m in middle:
+            if (m.get("role") == "user" and isinstance(m.get("content"), str)
+                    and m["content"].startswith(COMPACTION_MARKER)):
+                prev = m["content"]
+            else:
+                folded.append(m)
+        if not folded:
+            return False
+
+        transcript = "\n".join(self._dump_msg(m) for m in folded)
+        if len(transcript) > cfg.max_summary_input_chars:
+            keep = cfg.max_summary_input_chars // 2
+            transcript = transcript[:keep] + "\n…[middle elided]…\n" + transcript[-keep:]
+
+        sm = [
+            {"role": "system", "content": _SUMMARY_INSTR},
+            {"role": "user", "content": (
+                (f"Previous summary:\n{prev}\n\n" if prev else "")
+                + f"Conversation to summarize:\n\n{transcript}")},
+        ]
+        result = await self.llm.chat(sm, None)
+        summary = (result.content or "").strip()
+        cs = self.stats.for_channel(key) if self.stats is not None else None
+        if cs is not None:
+            cs.llm_calls += 1
+            cs.usage(result.prompt_tokens, result.completion_tokens)
+        if not summary:
+            log.warning("compaction: summarizer returned nothing; session left unchanged")
+            return False
+
+        summary_msg = {"role": "user", "content": f"{COMPACTION_MARKER}\n{summary}"}
+        msgs[:] = keep_head + [summary_msg] + tail
+        self._last_usage[key] = self._estimate_tokens(msgs)
+        if cs is not None:
+            cs.compactions += 1
+            self.stats.save(key)
+        self._save(key)
+        log.info("compacted %s: %d -> %d messages", key, before, len(msgs))
+        return True
+
+    async def compact_now(self, key: str) -> str:
+        """Manual compaction for /compact."""
+        if self.compression is None:
+            return "compression disabled — set `compression.enabled: true` in config.yaml"
+        msgs = self._session(key)
+        if len(msgs) < 6:
+            return f"nothing to compact ({len(msgs)} messages)"
+        before = len(msgs)
+        if await self._compact(key, msgs):
+            return f"compacted: {before} -> {len(msgs)} messages"
+        return f"compaction failed — session unchanged ({before} messages)"
 
     def reset(self, key: str) -> None:
         self.sessions.pop(key, None)
@@ -134,10 +269,14 @@ class Agent:
         msgs.append({"role": "user", "content": user_text})
         self._log_msg(session_key, msgs[-1])
         self._trim(msgs)
+        if self.compression is not None:
+            await self._maybe_compact(session_key, msgs)
         tools = self.registry.openai_schema()
 
         for _ in range(self.cfg.max_tool_iterations):
             result = await self.llm.chat(msgs, tools)
+            if result.prompt_tokens is not None:
+                self._last_usage[session_key] = result.prompt_tokens
             if cs is not None:
                 cs.llm_calls += 1
                 cs.usage(result.prompt_tokens, result.completion_tokens)

@@ -93,6 +93,15 @@ class HistoryCfg:
 
 
 @dataclass
+class CompressionCfg:
+    enabled: bool = True
+    threshold: float = 0.5        # compact when prompt tokens >= threshold * context_length
+    context_length: int = 128000  # set to your model's real context window
+    protect_last_n: int = 20      # recent messages always kept verbatim
+    max_summary_input_chars: int = 100000  # cap on what is sent to the summarizer
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -111,6 +120,7 @@ class Config:
     workspace: Path
     config_root: Path = Path(".")
     history: HistoryCfg = field(default_factory=HistoryCfg)
+    compression: CompressionCfg = field(default_factory=CompressionCfg)
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -155,6 +165,7 @@ def load_config(path: str | Path) -> Config:
     st = StatsCfg(**_pick(StatsCfg, _section(data, "stats")))
     wui = WebUICfg(**_pick(WebUICfg, _section(data, "webui")))
     hist = HistoryCfg(**_pick(HistoryCfg, _section(data, "history")))
+    comp = CompressionCfg(**_pick(CompressionCfg, _section(data, "compression")))
 
     return Config(
         bot_token=token,
@@ -177,4 +188,5 @@ def load_config(path: str | Path) -> Config:
         workspace=workspace,
         config_root=root,
         history=hist,
+        compression=comp,
     )

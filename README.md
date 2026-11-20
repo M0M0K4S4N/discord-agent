@@ -11,6 +11,7 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Vision** — image attachments are sent to the model as base64 parts (needs a vision-capable model)
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
 - **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
+- **Auto-compaction** — when the prompt passes `compression.threshold` of the context window, old messages are folded into a rolling summary by one LLM call; `/compact` triggers it manually (admin)
 - **Usage stats** — `/stats` shows messages/replies/LLM calls/tokens/tool calls since startup (admin)
 
 No queue, no server: sessions are plain JSON files, memory is a markdown file, and the only
@@ -104,6 +105,34 @@ stdlib only). It survives `/reset` and restarts, and is never trimmed.
   start (tracked in `history_meta`, never double-imported).
 - Set `history.enabled: false` to turn it off entirely.
 
+## Context compaction
+
+Long conversations are kept inside the model's context window by folding the
+middle into a summary. When the prompt (real token count from the previous
+call, or a chars/4 estimate for the first turn) reaches
+`compression.threshold × compression.context_length`, the agent:
+
+1. keeps the system prompt, the opening exchange and a verbatim tail of at
+   least `compression.protect_last_n` messages — a tool-call group is never
+   split, and at least one real user message always survives;
+2. sends the folded middle to the model once with a summarization instruction
+   (its usage counts towards `/stats`);
+3. replaces the middle with a single `[CONTEXT SUMMARY …]` message. On the
+   next compaction the summary is *updated in place*, so there is always
+   exactly one.
+
+The permanent history log is written **before** compaction, so nothing is ever
+lost — `/search` still finds messages the model no longer sees. `/compact`
+(admin) runs the same fold on demand. Tune it to your endpoint:
+
+```yaml
+compression:
+  enabled: true
+  threshold: 0.5          # start folding at 50% of the window
+  context_length: 128000  # set to your model's real context window
+  protect_last_n: 20      # recent messages kept verbatim
+```
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
@@ -132,6 +161,7 @@ Optional local config editor (`webui.enabled: true` in config.yaml, default off)
 - `/tools` — list available tools (🔒 = admin-only)
 - `/stats` — usage since startup: messages, replies, tokens, tool calls (admin)
 - `/search <text>` — full-text search across all channels' history (admin)
+- `/compact` — compress this channel's history into a summary now (admin)
 - `/reset` — clear this channel's conversation memory (RAM + `state/` file)
 - `/reload` — re-read config.yaml, skills and MCP servers (admin)
 

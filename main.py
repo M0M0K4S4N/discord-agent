@@ -58,7 +58,7 @@ def main() -> None:
         if n_hist:
             log.info("history: imported %d messages from legacy session files", n_hist)
     agent = Agent(cfg.agent, llm, skills, registry, identity=identity, state_dir=state_dir,
-                  stats=stats, history=history)
+                  stats=stats, history=history, compression=cfg.compression)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
     log.info(
