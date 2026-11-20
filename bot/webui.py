@@ -1,8 +1,10 @@
-"""Lightweight web UI for editing config.yaml — raw text or form (oat.css), zero deps.
+"""Admin dashboard for discord-agent-bot — edit config.yaml (form + raw), view status.
 
 Runs on aiohttp (already a discord.py dependency) inside the bot's event loop.
-Enable via `webui.enabled: true` in config.yaml. If `webui.token` is set, every
-/api call must send it as the `X-Auth` header (the page asks for it in-browser).
+The page is a single inline HTML file with hand-rolled dark dashboard CSS —
+no CDN, no build step, works offline. Enable via `webui.enabled: true` in
+config.yaml. If `webui.token` is set, every /api call must send it as the
+`X-Auth` header (the page asks for it in-browser).
 """
 
 from __future__ import annotations
@@ -64,60 +66,171 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>discord-agent-bot — config</title>
-<link rel="stylesheet" href="https://unpkg.com/@knadh/oat/oat.min.css">
-<script src="https://unpkg.com/@knadh/oat/oat.min.js" defer></script>
+<title>discord-agent-bot — admin dashboard</title>
 <style>
-  main { max-width: 860px; margin: 0 auto; padding: 1rem; }
-  section[data-tab] { display: none; }
-  section[data-tab].active { display: block; }
-  nav button { margin-right: .25rem; }
-  form.grid label { display: block; margin-bottom: .6rem; }
-  #raw { min-height: 55vh; font-family: ui-monospace, monospace; }
-  #msg { min-height: 1.5rem; }
-  details { margin-bottom: 1rem; }
+* { box-sizing: border-box; }
+:root {
+  --bg:#0b0e14; --panel:#141822; --panel2:#1a2030; --border:#242b3d;
+  --text:#e8ecf4; --muted:#8a94aa; --accent:#6d8dff; --accent2:#8b5cf6;
+  --radius:14px;
+}
+body { margin:0; font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;
+  background:var(--bg); color:var(--text); display:flex; min-height:100vh; }
+aside { width:232px; flex:0 0 232px; background:var(--panel); border-right:1px solid var(--border);
+  padding:20px 14px; position:sticky; top:0; height:100vh; display:flex; flex-direction:column; gap:4px; }
+.brand { display:flex; align-items:center; gap:10px; padding:4px 10px 18px; }
+.brand .logo { width:34px; height:34px; border-radius:10px; flex:0 0 34px;
+  background:linear-gradient(135deg,var(--accent),var(--accent2)); display:grid; place-items:center;
+  font-size:16px; color:#fff; }
+.brand b { font-size:14px; display:block; }
+.brand small { color:var(--muted); font-size:11px; }
+aside a { display:flex; align-items:center; gap:10px; padding:9px 12px; border-radius:10px;
+  color:var(--muted); text-decoration:none; cursor:pointer; font-weight:500; }
+aside a:hover { background:var(--panel2); color:var(--text); }
+aside a.active { background:linear-gradient(135deg, rgba(109,141,255,.18), rgba(139,92,246,.14));
+  color:var(--text); box-shadow:inset 0 0 0 1px rgba(109,141,255,.35); }
+aside .foot { margin-top:auto; color:var(--muted); font-size:11px; padding:10px; line-height:1.6; }
+aside .foot code { color:var(--text); word-break:break-all; }
+main { flex:1; padding:22px 28px 44px; max-width:1080px; }
+header { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
+header h1 { font-size:20px; margin:0 8px 0 0; }
+.chip { border:1px solid var(--border); background:var(--panel); border-radius:999px;
+  padding:4px 12px; font-size:12px; color:var(--muted); }
+.chip b { color:var(--text); font-weight:600; }
+.spacer { flex:1; }
+.sub { color:var(--muted); margin:0 0 18px; }
+.btn { border:0; border-radius:10px; padding:9px 16px; font-weight:600; font-size:13px;
+  cursor:pointer; color:#fff; background:linear-gradient(135deg,var(--accent),var(--accent2)); }
+.btn:hover { filter:brightness(1.12); }
+.btn.ghost { background:var(--panel2); color:var(--text); border:1px solid var(--border); font-weight:500; }
+section[data-tab] { display:none; }
+section[data-tab].active { display:block; }
+.cards { display:grid; grid-template-columns:repeat(auto-fill,minmax(460px,1fr)); gap:14px; }
+.card { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:16px 18px; }
+.card-head { display:flex; gap:12px; align-items:center; margin-bottom:10px; }
+.card-head .ico { width:38px; height:38px; border-radius:10px; background:var(--panel2);
+  display:grid; place-items:center; font-size:18px; flex:0 0 38px; }
+.card-head h3 { margin:0; font-size:15px; }
+.card-head p { margin:0; color:var(--muted); font-size:12px; }
+.row { display:flex; align-items:center; justify-content:space-between; gap:14px;
+  padding:9px 0; border-top:1px solid var(--border); }
+.row:first-child { border-top:0; }
+.lbl span { display:block; font-weight:500; }
+.lbl small { color:var(--muted); font-size:11px; }
+input[type=text], input[type=number], textarea {
+  background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:10px;
+  padding:8px 12px; font-size:13px; width:250px; max-width:52%;
+}
+input:focus, textarea:focus { outline:none; border-color:var(--accent);
+  box-shadow:0 0 0 3px rgba(109,141,255,.18); }
+.switch { position:relative; width:44px; height:24px; flex:0 0 44px; }
+.switch input { position:absolute; opacity:0; inset:0; margin:0; cursor:pointer; }
+.knob { position:absolute; inset:0; background:var(--panel2); border:1px solid var(--border);
+  border-radius:999px; transition:.15s; }
+.knob::before { content:""; position:absolute; width:18px; height:18px; border-radius:50%;
+  background:var(--muted); top:2px; left:2px; transition:.15s; }
+.switch input:checked + .knob { background:rgba(109,141,255,.35); border-color:var(--accent); }
+.switch input:checked + .knob::before { left:22px; background:var(--accent); }
+.actions { display:flex; gap:12px; margin-top:16px; align-items:center; flex-wrap:wrap; }
+.actions small { color:var(--muted); }
+textarea#raw { width:100%; max-width:none; min-height:58vh;
+  font:13px/1.55 ui-monospace,"SF Mono",Menlo,Consolas,monospace; resize:vertical; }
+#info { display:grid; grid-template-columns:repeat(auto-fill,minmax(200px,1fr)); gap:14px; }
+.stat { background:var(--panel); border:1px solid var(--border); border-radius:var(--radius); padding:14px 16px; }
+.stat small { color:var(--muted); display:block; font-size:11px; text-transform:uppercase;
+  letter-spacing:.5px; margin-bottom:4px; }
+.stat b { font-size:15px; overflow-wrap:break-word; }
+#toast { position:fixed; right:20px; bottom:20px; background:var(--panel2);
+  border:1px solid var(--border); color:var(--text); border-radius:12px; padding:12px 18px;
+  opacity:0; transform:translateY(8px); transition:.2s; pointer-events:none; max-width:440px;
+  box-shadow:0 8px 30px rgba(0,0,0,.45); z-index:9; }
+#toast.show { opacity:1; transform:none; }
+#toast.ok { border-color:rgba(52,201,138,.55); }
+#toast.err { border-color:rgba(255,92,108,.55); }
+@media (max-width:840px) {
+  body { flex-direction:column; }
+  aside { position:static; width:auto; height:auto; flex:none; flex-direction:row;
+    align-items:center; overflow-x:auto; padding:10px 14px; }
+  .brand { padding:0 10px 0 0; } aside .foot { display:none; }
+  main { padding:16px; } .cards { grid-template-columns:1fr; }
+}
 </style>
 </head>
 <body>
+<aside>
+  <div class="brand">
+    <div class="logo">&#9670;</div>
+    <div><b>discord-agent-bot</b><small>admin dashboard</small></div>
+  </div>
+  <a data-tab="form" class="active">&#128736;&#65039; Config</a>
+  <a data-tab="raw">&#128196; Raw YAML</a>
+  <a data-tab="info">&#128202; Status</a>
+  <div class="foot">config file<br><code id="cfgpath">?</code></div>
+</aside>
 <main>
-  <hgroup>
-    <h2>discord-agent-bot</h2>
-    <p>config editor — form &amp; raw. Most changes need <b>Reload</b> (or restart) to apply.</p>
-  </hgroup>
-  <nav>
-    <button data-tab="form" class="active">Form</button>
-    <button data-tab="raw">Raw</button>
-    <button data-tab="info">Info</button>
-  </nav>
-  <p id="msg" role="alert"></p>
+  <header>
+    <h1 id="tabtitle">Config</h1>
+    <span class="chip">&#9201;&#65039; <b id="chip-uptime">&mdash;</b></span>
+    <span class="chip">&#129504; <b id="chip-model">&mdash;</b></span>
+    <span class="chip">&#128295; <b id="chip-tools">&mdash;</b></span>
+    <span class="spacer"></span>
+    <button id="reload" class="btn ghost">&#10227; Reload bot</button>
+  </header>
+  <p class="sub" id="tabdesc">Edit config.yaml below &mdash; save, then <b>Reload bot</b> to apply (webui settings need a restart).</p>
 
   <section data-tab="form" class="active">
-    <form id="frm" class="grid"></form>
-    <button id="save-form">Save form</button>
-    <button id="reload" class="outline">Reload bot (config/skills/MCP)</button>
+    <div class="cards" id="frm"></div>
+    <div class="actions">
+      <button id="save-form" class="btn">&#128190; Save form</button>
+      <small>Saves only the fields shown; comments and unknown keys are preserved.</small>
+    </div>
   </section>
 
   <section data-tab="raw">
     <textarea id="raw" spellcheck="false"></textarea>
-    <button id="save-raw">Save raw</button>
-    <button id="reload2" class="outline">Reload bot</button>
-    <p><small>Raw saves replace the whole file; YAML is validated before writing.</small></p>
+    <div class="actions">
+      <button id="save-raw" class="btn">&#128190; Save raw</button>
+      <small>Raw saves replace the whole file &mdash; YAML is validated before writing.</small>
+    </div>
   </section>
 
   <section data-tab="info">
-    <dl id="info"><dt>loading…</dt></dl>
+    <div id="info"><div class="stat"><small>loading&hellip;</small></div></div>
   </section>
 </main>
+<div id="toast"></div>
 <script>
 const $ = q => document.querySelector(q);
 let TOKEN = localStorage.getItem('webui_token') || '';
 const SCHEMA = __FORM_FIELDS__;
 let VALUES = {};
 
-function setMsg(text, ok) {
-  const el = $('#msg');
-  el.textContent = text;
-  el.className = ok ? 'success' : 'error';
+const SECTIONS = {
+  discord:     {icon:'\\u{1F4AC}', title:'Discord',      desc:'Gateway behaviour'},
+  llm:         {icon:'\\u{1F9E0}', title:'LLM',          desc:'Model endpoint'},
+  agent:       {icon:'\\u{1F916}', title:'Agent',        desc:'Conversation loop limits'},
+  tools:       {icon:'\\u{1F527}', title:'Tools',        desc:'Built-in tools'},
+  identity:    {icon:'\\u{1F3AD}', title:'Identity',     desc:'SYSTEM.md + SOUL.md'},
+  memory:      {icon:'\\u{1F4DD}', title:'Memory',       desc:'Long-term memory file'},
+  sessions:    {icon:'\\u{1F4BE}', title:'Sessions',     desc:'Per-channel persistence'},
+  stats:       {icon:'\\u{1F4CA}', title:'Stats',        desc:'Usage counters'},
+  history:     {icon:'\\u{1F5C2}\\u{FE0F}', title:'History',  desc:'Permanent log + /search'},
+  compression: {icon:'\\u{1F4E6}', title:'Compression',  desc:'Auto context compaction'},
+  webui:       {icon:'\\u{1F310}', title:'Web UI',       desc:'This dashboard (restart to apply)'},
+};
+const TABS = {
+  form: ['Config', 'Edit config.yaml below \\u2014 save, then <b>Reload bot</b> to apply (webui settings need a restart).'],
+  raw:  ['Raw YAML', 'Edit the whole file \\u2014 validated before writing.'],
+  info: ['Status', 'Live counters from the running bot.'],
+};
+
+let toastTimer;
+function toast(text, ok) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.className = 'show ' + (ok ? 'ok' : 'err');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, 3500);
 }
 
 async function api(path, opts = {}) {
@@ -133,21 +246,29 @@ async function api(path, opts = {}) {
   return j;
 }
 
-function inputFor(sec, key, kind, val) {
+const esc = s => s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function rowFor(sec, key, kind, val, label) {
   const name = sec + '.' + key;
+  const lbl = `<div class="lbl"><span>${esc(label)}</span><small>${esc(name)}</small></div>`;
   if (kind === 'bool') {
-    return `<label><input type="checkbox" name="${name}" ${val ? 'checked' : ''}> ${key} <small>(${sec})</small></label>`;
+    return `<div class="row">${lbl}<label class="switch"><input type="checkbox" name="${name}" ${val ? 'checked' : ''}><span class="knob"></span></label></div>`;
   }
-  if (kind === 'int') return `<label>${key} <small>(${sec})</small> <input type="number" step="1" name="${name}" value="${val === null || val === undefined ? '' : val}"></label>`;
-  if (kind === 'float' || kind === 'int?') return `<label>${key} <small>(${sec})</small> <input type="number" step="any" name="${name}" value="${val === null || val === undefined ? '' : val}"></label>`;
-  if (kind === 'float?') return `<label>${key} <small>(${sec})</small> <input type="number" step="any" name="${name}" value="${val === null || val === undefined ? '' : val}"></label>`;
-  return `<label>${key} <small>(${sec})</small> <input type="text" name="${name}" value="${val === null || val === undefined ? '' : String(val).replaceAll('"', '&quot;')}"></label>`;
+  const type = kind === 'int' || kind === 'int?' || kind === 'float' || kind === 'float?' ? 'number' : 'text';
+  const step = (kind === 'float' || kind === 'float?') ? ' step="any"' : (type === 'number' ? ' step="1"' : '');
+  const v = val === null || val === undefined ? '' : (type === 'text' ? esc(String(val)) : val);
+  return `<div class="row">${lbl}<input type="${type}"${step} name="${name}" value="${v}"></div>`;
 }
 
 function renderForm() {
-  $('#frm').innerHTML = SCHEMA.map(([sec, key, kind, label]) => {
-    const val = (VALUES[sec] || {})[key];
-    return inputFor(sec, key, kind, val);
+  const groups = {};
+  for (const [sec, key, kind, label] of SCHEMA) (groups[sec] = groups[sec] || []).push([key, kind, label]);
+  $('#frm').innerHTML = Object.entries(groups).map(([sec, fields]) => {
+    const meta = SECTIONS[sec] || {icon:'\\u{2699}\\u{FE0F}', title:sec, desc:''};
+    const rows = fields.map(([key, kind, label]) =>
+      rowFor(sec, key, kind, (VALUES[sec] || {})[key], label)).join('');
+    return `<div class="card"><div class="card-head"><span class="ico">${meta.icon}</span>` +
+      `<div><h3>${esc(meta.title)}</h3><p>${esc(meta.desc)}</p></div></div>${rows}</div>`;
   }).join('');
 }
 
@@ -156,9 +277,10 @@ function collectForm() {
   for (const [sec, key, kind] of SCHEMA) {
     const name = sec + '.' + key;
     const el = document.querySelector(`[name="${CSS.escape(name)}"]`);
+    if (kind === 'bool') { (values[sec] = values[sec] || {})[key] = el.checked; continue; }
+    if ((kind === 'int' || kind === 'float') && el.value.trim() === '') continue; // empty = leave key untouched
     let v;
-    if (kind === 'bool') v = el.checked;
-    else if (kind === 'int') v = parseInt(el.value, 10);
+    if (kind === 'int') v = parseInt(el.value, 10);
     else if (kind === 'float' || kind === 'float?') v = el.value === '' ? null : parseFloat(el.value);
     else if (kind === 'int?') v = el.value === '' ? null : parseInt(el.value, 10);
     else v = el.value;
@@ -167,46 +289,65 @@ function collectForm() {
   return values;
 }
 
-document.querySelectorAll('nav button').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('nav button').forEach(x => x.classList.toggle('active', x === b));
+document.querySelectorAll('aside a').forEach(a => a.addEventListener('click', () => {
+  document.querySelectorAll('aside a').forEach(x => x.classList.toggle('active', x === a));
   document.querySelectorAll('section[data-tab]').forEach(s =>
-    s.classList.toggle('active', s.dataset.tab === b.dataset.tab));
-  if (b.dataset.tab === 'info') loadInfo();
+    s.classList.toggle('active', s.dataset.tab === a.dataset.tab));
+  const [title, desc] = TABS[a.dataset.tab] || [a.dataset.tab, ''];
+  $('#tabtitle').textContent = title;
+  $('#tabdesc').innerHTML = desc;
+  if (a.dataset.tab === 'info') loadInfo();
 }));
 
 $('#save-form').addEventListener('click', async () => {
   try {
     await api('/api/config/form', {method: 'POST', body: JSON.stringify({values: collectForm()})});
-    setMsg('saved ✅ — use Reload bot to apply', true);
-  } catch (e) { setMsg('save failed: ' + e.message, false); }
+    toast('saved \\u2705 \\u2014 use Reload bot to apply', true);
+  } catch (e) { toast('save failed: ' + e.message, false); }
 });
 $('#save-raw').addEventListener('click', async () => {
   try {
     await api('/api/config', {method: 'POST', body: JSON.stringify({raw: $('#raw').value})});
-    setMsg('saved ✅ — use Reload bot to apply', true);
+    toast('saved \\u2705 \\u2014 use Reload bot to apply', true);
     await loadConfig();
-  } catch (e) { setMsg('save failed: ' + e.message, false); }
+  } catch (e) { toast('save failed: ' + e.message, false); }
 });
 $('#reload').addEventListener('click', doReload);
-$('#reload2').addEventListener('click', doReload);
 async function doReload() {
   try {
     const j = await api('/api/reload', {method: 'POST'});
-    setMsg(j.summary, true);
-  } catch (e) { setMsg('reload failed: ' + e.message, false); }
+    toast(j.summary, true);
+    loadStatus().catch(() => {});
+  } catch (e) { toast('reload failed: ' + e.message, false); }
 }
 
 async function loadConfig() {
   const j = await api('/api/config');
   VALUES = j.values;
   $('#raw').value = j.raw;
+  $('#cfgpath').textContent = j.path || '?';
   renderForm();
 }
-async function loadInfo() {
+
+async function loadStatus() {
   const j = await api('/api/status');
-  $('#info').innerHTML = Object.entries(j).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  $('#chip-model').textContent = j.model || '?';
+  $('#chip-uptime').textContent = j.uptime || '\\u2014';
+  $('#chip-tools').textContent = (j.tools !== undefined ? j.tools : '?') + ' tools';
+  const order = ['uptime', 'model', 'llm', 'tools', 'mcp servers', 'webui',
+                 'messages', 'replies', 'llm calls', 'compactions', 'compaction',
+                 'tokens in', 'tokens out', 'history messages'];
+  const keys = Object.keys(j).sort((a, b) => {
+    const ia = order.indexOf(a), ib = order.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  $('#info').innerHTML = keys.map(k =>
+    `<div class="stat"><small>${esc(k)}</small><b>${esc(String(j[k]))}</b></div>`).join('');
 }
-loadConfig().catch(e => setMsg('load failed: ' + e.message, false));
+const loadInfo = loadStatus;
+
+loadConfig().catch(e => toast('load failed: ' + e.message, false));
+loadStatus().catch(() => {});
 </script>
 </body>
 </html>
@@ -302,8 +443,7 @@ class WebUI:
         return app
 
     async def _page(self, request: web.Request) -> web.Response:
-        fields = [[s, k, kind] for s, k, kind, _ in FORM_FIELDS]
-        html = PAGE.replace("__FORM_FIELDS__", str(fields))
+        html = PAGE.replace("__FORM_FIELDS__", str([list(f) for f in FORM_FIELDS]))
         return web.Response(text=html, content_type="text/html")
 
     async def _get_config(self, request: web.Request) -> web.Response:
@@ -342,7 +482,6 @@ class WebUI:
     async def _status(self, request: web.Request) -> web.Response:
         cfg = self.gateway.cfg
         g = self.gateway
-        stats = g.agent.stats
         info = {
             "model": cfg.llm.model,
             "llm": cfg.llm.base_url,
@@ -350,8 +489,27 @@ class WebUI:
             "mcp servers": len(cfg.mcp_servers),
             "webui": f"http://{cfg.webui.host}:{cfg.webui.port}",
         }
+        stats = getattr(g.agent, "stats", None)
         if stats is not None:
             info["uptime"] = stats.uptime()
+            t = stats.totals()
+            info["messages"] = t.messages
+            info["replies"] = t.replies
+            info["llm calls"] = t.llm_calls
+            info["compactions"] = t.compactions
+            info["tokens in"] = f"{t.prompt_tokens:,}"
+            info["tokens out"] = f"{t.completion_tokens:,}"
+        hist = getattr(g.agent, "history", None)
+        if hist is not None:
+            try:
+                info["history messages"] = hist.count()
+            except Exception:
+                pass
+        comp = getattr(g.agent, "compression", None)
+        if comp is not None:
+            info["compaction"] = (
+                f"on @ {comp.threshold:.0%} of {comp.context_length:,} tokens"
+                if comp.enabled else "off")
         return web.json_response(info)
 
     async def start(self) -> None:

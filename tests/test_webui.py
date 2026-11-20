@@ -96,7 +96,10 @@ def test_server_roundtrip_and_auth(tmp_path, monkeypatch):
             async with aiohttp.ClientSession() as s:
                 async with s.get(f"{base}/") as r:  # page itself needs no token
                     assert r.status == 200
-                    assert "oat.min.css" in await r.text()
+                    text = await r.text()
+                    assert 'data-tab="form"' in text  # dashboard page renders
+                    assert "FORM_FIELDS" not in text  # placeholder replaced
+                    assert "run_shell" in text  # form schema embedded
                 async with s.get(f"{base}/api/config") as r:  # api does
                     assert r.status == 401
                 hdr = {"X-Auth": "s3cret"}
