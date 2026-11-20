@@ -97,6 +97,20 @@ beyond `discord.max_images` per message degrade to `[attachment: name]` notes. W
 Discord's reply feature, the referenced message is prefixed as `[replying to <author>: <text>]`
 so the agent knows what is being responded to.
 
+## Web UI
+
+Optional local config editor (`webui.enabled: true` in config.yaml, default off):
+
+- Served by the bot process itself (aiohttp, no new dependency) on `webui.host:port` (default `http://127.0.0.1:8321`).
+- **Form** tab edits scalar keys (LLM, tools toggles, memory/sessions/stats, limits) with
+  comments and ordering in config.yaml preserved.
+- **Raw** tab edits the whole YAML file; both paths validate the YAML (and load it into
+  the config dataclasses) before writing anything.
+- **Reload bot** button applies config/skills/MCP changes without a restart
+  (some keys — e.g. `webui.*`, `discord.token_env` — still need a restart).
+- Set `webui.token` to require an `X-Auth` token on every API call (the page prompts
+  for it in the browser). Keep `host` on `127.0.0.1` unless you set a token.
+
 ## Slash commands
 
 - `/skills` — list installed skills

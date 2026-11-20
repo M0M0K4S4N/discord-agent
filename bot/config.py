@@ -79,6 +79,14 @@ class StatsCfg:
 
 
 @dataclass
+class WebUICfg:
+    enabled: bool = False
+    host: str = "127.0.0.1"  # keep loopback unless you also set a token
+    port: int = 8321
+    token: str = ""  # when set, /api calls need the X-Auth header
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -91,6 +99,7 @@ class Config:
     state_dir: Path
     stats: StatsCfg
     stats_dir: Path
+    webui: WebUICfg
     skills_dirs: list[Path]
     mcp_servers: dict[str, dict]
     workspace: Path
@@ -136,6 +145,7 @@ def load_config(path: str | Path) -> Config:
     mem_data = _section(data, "memory")
     sess = SessionsCfg(**_pick(SessionsCfg, _section(data, "sessions")))
     st = StatsCfg(**_pick(StatsCfg, _section(data, "stats")))
+    wui = WebUICfg(**_pick(WebUICfg, _section(data, "webui")))
 
     return Config(
         bot_token=token,
@@ -152,6 +162,7 @@ def load_config(path: str | Path) -> Config:
         state_dir=root / sess.dir,
         stats=st,
         stats_dir=root / st.dir,
+        webui=wui,
         skills_dirs=skills_dirs,
         mcp_servers=mcp_servers,
         workspace=workspace,

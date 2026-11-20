@@ -40,6 +40,12 @@ stats:
   enabled: true           # per-channel usage counters shown by /stats
   dir: state/stats        # relative to this config file; one JSON per channel, survives restarts
 
+webui:
+  enabled: false          # local web UI for editing config (form + raw)
+  host: 127.0.0.1         # keep loopback unless you also set a token
+  port: 8321
+  token: ""               # when set, /api calls must send it as the X-Auth header
+
 tools:
   web_fetch: true
   web_search: true

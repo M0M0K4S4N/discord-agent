@@ -13,6 +13,7 @@ from .config import Config, load_config
 from .mcp_bridge import MCPManager
 from .skills import SkillRegistry
 from .tools import ToolRegistry
+from .webui import WebUI
 
 log = logging.getLogger("gateway")
 
@@ -97,6 +98,7 @@ class AgentBot(discord.Client):
         self.registry = registry
         self.mcp = mcp
         self.tree = app_commands.CommandTree(self)
+        self.webui: WebUI | None = None
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
         self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
@@ -104,6 +106,9 @@ class AgentBot(discord.Client):
     async def setup_hook(self) -> None:
         await self.mcp.start_all()
         self.registry.rebuild()
+        if self.cfg.webui.enabled:
+            self.webui = WebUI(self)
+            await self.webui.start()
         self._register_commands()
         if self._guild_allow:
             for gid in self._guild_allow:  # guild-scoped sync appears instantly
@@ -115,6 +120,8 @@ class AgentBot(discord.Client):
         log.info("slash commands synced")
 
     async def close(self) -> None:
+        if self.webui is not None:
+            await self.webui.stop()
         await self.mcp.close()
         await super().close()
 
