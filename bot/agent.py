@@ -13,7 +13,7 @@ from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
 from .skills import SkillRegistry
 from .stats import Stats
-from .tools import ToolRegistry
+from .tools import ToolRegistry, ToolSession, reset_tool_session, set_tool_session
 
 log = logging.getLogger("agent")
 
@@ -254,7 +254,8 @@ class Agent:
                            "(empty — use memory_write to save durable facts or preferences; keep it compact)")
         return prompt
 
-    async def run(self, session_key: str, user_text: str | list, is_admin: bool = False) -> str:
+    async def run(self, session_key: str, user_text: str | list, is_admin: bool = False,
+                  user_id: str | None = None) -> str:
         msgs = self._session(session_key)
         cs = self.stats.for_channel(session_key) if self.stats is not None else None
         if cs is not None:
@@ -272,40 +273,43 @@ class Agent:
         if self.compression is not None:
             await self._maybe_compact(session_key, msgs)
         tools = self.registry.openai_schema()
-
-        for _ in range(self.cfg.max_tool_iterations):
-            result = await self.llm.chat(msgs, tools)
-            if result.prompt_tokens is not None:
-                self._last_usage[session_key] = result.prompt_tokens
+        token = set_tool_session(ToolSession(session_key, user_id))
+        try:
+            for _ in range(self.cfg.max_tool_iterations):
+                result = await self.llm.chat(msgs, tools)
+                if result.prompt_tokens is not None:
+                    self._last_usage[session_key] = result.prompt_tokens
+                if cs is not None:
+                    cs.llm_calls += 1
+                    cs.usage(result.prompt_tokens, result.completion_tokens)
+                if not result.tool_calls:
+                    reply = result.content.strip()
+                    msgs.append({"role": "assistant", "content": reply})
+                    self._log_msg(session_key, msgs[-1])
+                    self._trim(msgs)
+                    self._save(session_key)
+                    if cs is not None:
+                        cs.replies += 1
+                        self.stats.save(session_key)
+                    return reply or "(empty reply)"
+                am = self._assistant_tool_msg(result)
+                msgs.append(am)
+                self._log_msg(session_key, am)
+                for tc in result.tool_calls:
+                    log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
+                    out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
+                    if cs is not None:
+                        cs.tool(tc.name)
+                    tool_msg = {"role": "tool", "tool_call_id": tc.id,
+                                "content": out[: self.cfg.max_tool_output_chars]}
+                    msgs.append(tool_msg)
+                    self._log_msg(session_key, tool_msg)
+            self._save(session_key)
             if cs is not None:
-                cs.llm_calls += 1
-                cs.usage(result.prompt_tokens, result.completion_tokens)
-            if not result.tool_calls:
-                reply = result.content.strip()
-                msgs.append({"role": "assistant", "content": reply})
-                self._log_msg(session_key, msgs[-1])
-                self._trim(msgs)
-                self._save(session_key)
-                if cs is not None:
-                    cs.replies += 1
-                    self.stats.save(session_key)
-                return reply or "(empty reply)"
-            am = self._assistant_tool_msg(result)
-            msgs.append(am)
-            self._log_msg(session_key, am)
-            for tc in result.tool_calls:
-                log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
-                out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
-                if cs is not None:
-                    cs.tool(tc.name)
-                tool_msg = {"role": "tool", "tool_call_id": tc.id,
-                            "content": out[: self.cfg.max_tool_output_chars]}
-                msgs.append(tool_msg)
-                self._log_msg(session_key, tool_msg)
-        self._save(session_key)
-        if cs is not None:
-            self.stats.save(session_key)
-        return "(stopped: too many tool iterations)"
+                self.stats.save(session_key)
+            return "(stopped: too many tool iterations)"
+        finally:
+            reset_tool_session(token)
 
     def _assistant_tool_msg(self, result: LLMResult) -> dict:
         return {

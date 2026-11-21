@@ -14,6 +14,7 @@ from bot.history import History
 from bot.identity import IdentityStore
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
+from bot.reminders import Reminders
 from bot.skills import SkillRegistry
 from bot.stats import Stats
 from bot.tools import ToolContext, ToolRegistry
@@ -45,7 +46,13 @@ def main() -> None:
 
     cfg.workspace.mkdir(parents=True, exist_ok=True)
     mcp = MCPManager(cfg.mcp_servers, tool_timeout_s=cfg.agent.tool_timeout_s)
-    registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills, mcp=mcp))
+    reminders: Reminders | None = None
+    if cfg.reminders.enabled:
+        rem_path = cfg.state_dir / cfg.reminders.file
+        rem_path.parent.mkdir(parents=True, exist_ok=True)
+        reminders = Reminders(rem_path, cfg.reminders)
+    registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills,
+                                        mcp=mcp, reminders=reminders))
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
     stats = Stats(cfg.stats_dir if cfg.stats.enabled else None)
@@ -61,6 +68,8 @@ def main() -> None:
                   stats=stats, history=history, compression=cfg.compression)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
+    if reminders is not None:
+        reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
     log.info(
         "starting: %d skills, %d mcp servers, model=%s @ %s",
         n_skills, len(cfg.mcp_servers), cfg.llm.model, cfg.llm.base_url,
