@@ -209,9 +209,11 @@ async def _remind(ctx: ToolContext, due, text: str, channel_id: str | None = Non
     if store is None:
         return "ERROR: reminders are disabled (reminders.enabled)"
     sess = current_tool_session()
-    ch = channel_id or (sess.session_key if sess else None)
+    raw = str(channel_id or "")
+    digits = re.sub(r"\D", "", raw)  # tolerate "<#123>", "channel 123"; reject words like "this"
+    ch = digits or (sess.session_key if sess else "")
     if not ch:
-        return "ERROR: cannot determine the channel — pass channel_id"
+        return "ERROR: cannot determine the channel — pass the numeric channel id or omit channel_id"
     try:
         due_ts = store.parse_due(due)
     except ValueError as e:
@@ -325,7 +327,7 @@ class ToolRegistry:
                                 "text": {"type": "string",
                                          "description": "short message shown when it fires"},
                                 "channel_id": {"type": "string",
-                                               "description": "defaults to the current channel"}},
+                                               "description": "numeric Discord channel id; OMIT to use the current channel"}},
                  "required": ["due", "text"], "additionalProperties": False},
                 _remind))
             self._add(Tool(

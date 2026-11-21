@@ -222,6 +222,22 @@ def test_remind_tool_missing_due(tmp_path, store):
     assert out.startswith("ERROR: bad 'due'")
 
 
+def test_remind_tool_placeholder_channel_falls_back(tmp_path, store):
+    r, _ = store
+    reg, _ = make_registry(tmp_path, store=r)
+    out = asyncio.run(reg.dispatch("remind", {"due": 9999999999, "text": "hi",
+                                              "channel_id": "this"}, False))
+    assert "in channel 42" in out  # session channel wins over a placeholder word
+
+
+def test_remind_tool_mention_style_channel(tmp_path, store):
+    r, _ = store
+    reg, _ = make_registry(tmp_path, store=r)
+    out = asyncio.run(reg.dispatch("remind", {"due": 9999999999, "text": "hi",
+                                              "channel_id": "<#777>"}, False))
+    assert "in channel 777" in out
+
+
 def test_remind_tool_enabled_flag_controls_registration(tmp_path, store):
     r, _ = store
     reg, _ = make_registry(tmp_path, store=r,

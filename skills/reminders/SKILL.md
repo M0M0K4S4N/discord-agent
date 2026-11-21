@@ -29,8 +29,9 @@ it renders in the user's locale: `สร้างแล้ว — จะแจ�
 
 ## Etiquette
 
-- Default target is the CURRENT channel; pass `channel_id` only when the user
-  explicitly asks for another channel.
+- Default target is the CURRENT channel — omit `channel_id` entirely. Never
+  pass a placeholder word like "this" or "here"; when the user really asks
+  for another channel, pass its NUMERIC Discord channel id.
 - Keep the stored `text` short and in the user's own words.
 - If they ask what reminders exist, call `remind_list` — don't guess ids.
 - If the cap is reached (`max_pending`), tell the user and offer to cancel one.
