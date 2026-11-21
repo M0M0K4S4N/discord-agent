@@ -168,7 +168,7 @@ The model can schedule reminders through chat: "remind me in 20 minutes",
 `remind_list`, `remind_cancel` — and a bundled skill (`skills/reminders/`)
 teaches the model how to turn conversational time into precise ISO datetimes.
 
-- Reminders are stored in `state/reminders.json` and **survive restarts**;
+- Reminders are stored in `state/reminders.db` (SQLite) and **survive restarts**;
   anything that came due while the bot was offline fires right after boot with
   a `(late)` prefix.
 - They fire in the channel where they were created, rendered with
