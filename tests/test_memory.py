@@ -17,7 +17,7 @@ def _registry(tmp_path):
         tools=ToolsCfg(web_fetch=False, web_search=False),
         identity=IdentityCfg(ws / "SYSTEM.md", ws / "SOUL.md"), memory=MemoryCfg(),
         sessions=SessionsCfg(), state_dir=ws / "state",
-        stats=StatsCfg(), stats_dir=ws / "state/stats",
+        stats=StatsCfg(), stats_db=ws / "state/stats.db",
         webui=WebUICfg(),
         skills_dirs=[], mcp_servers={}, workspace=ws,
     )

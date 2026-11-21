@@ -1,6 +1,7 @@
 """Tests for the reminders store, scheduler and tools."""
 
 import asyncio
+import json
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,7 +34,7 @@ class FakeClock:
 @pytest.fixture
 def store(tmp_path):
     clock = FakeClock(1000.0)
-    return Reminders(tmp_path / "reminders.json", RemindersCfg(), now=clock), clock
+    return Reminders(tmp_path / "reminders.db", RemindersCfg(), now=clock), clock
 
 
 def test_add_and_pending(store):
@@ -120,7 +121,8 @@ def test_fire_due_render_and_persist(store):
     assert fired == 1
     assert sent == [("42", "⏰ <@7> ping me")]
     assert r.pending() == []  # removed and persisted
-    assert "ping me" not in r.path.read_text(encoding="utf-8")
+    n = r._conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+    assert n == 0
     assert a.id  # sanity
 
 
@@ -194,7 +196,7 @@ def make_registry(tmp_path, store=None, reminders_cfg=None):
         tools=ToolsCfg(),
         identity=IdentityCfg(tmp_path / "SYSTEM.md", tmp_path / "SOUL.md"),
         memory=MemoryCfg(), sessions=SessionsCfg(), state_dir=tmp_path / "state",
-        stats=StatsCfg(), stats_dir=tmp_path / "state/stats", webui=WebUICfg(),
+        stats=StatsCfg(), stats_db=tmp_path / "state/stats.db", webui=WebUICfg(),
         skills_dirs=[tmp_path / "skills"], mcp_servers={}, workspace=tmp_path / "ws",
         reminders=reminders_cfg or RemindersCfg(),
     )
@@ -259,3 +261,18 @@ def test_remind_list_and_cancel(tmp_path, store):
     out = asyncio.run(reg.dispatch("remind_cancel", {"id": rid}, False))
     assert out.startswith("cancelled reminder #")
     assert asyncio.run(reg.dispatch("remind_cancel", {"id": rid}, False)).startswith("no pending")
+
+
+def test_migrates_legacy_json(tmp_path):
+    clock = FakeClock(1000.0)
+    legacy = tmp_path / "reminders.json"
+    legacy.write_text(json.dumps([{
+        "id": "abc12345", "channel_id": "42", "user_id": "7",
+        "text": "old one", "due": 1050.0, "created": 1000.0,
+    }]), encoding="utf-8")
+    r = Reminders(tmp_path / "reminders.db", RemindersCfg(), now=clock)
+    pend = r.pending()
+    assert len(pend) == 1 and pend[0].id == "abc12345" and pend[0].text == "old one"
+    assert not legacy.exists() and (tmp_path / "reminders.json.imported").exists()
+    r2 = Reminders(tmp_path / "reminders.db", RemindersCfg(), now=clock)  # no double import
+    assert len(r2.pending()) == 1

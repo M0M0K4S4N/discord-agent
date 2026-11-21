@@ -1,17 +1,42 @@
-"""Usage counters for /stats: per-channel/thread, persisted as JSON files."""
+"""Usage counters for /stats: per-channel/thread, persisted in SQLite."""
 
 from __future__ import annotations
 
 import json
 import logging
 import platform
-import re
+import sqlite3
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger("stats")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS channel_stats (
+    channel_key       TEXT PRIMARY KEY,
+    messages          INTEGER NOT NULL DEFAULT 0,
+    replies           INTEGER NOT NULL DEFAULT 0,
+    errors            INTEGER NOT NULL DEFAULT 0,
+    llm_calls         INTEGER NOT NULL DEFAULT 0,
+    compactions       INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_calls        TEXT    NOT NULL DEFAULT '{}',
+    first_seen        REAL    NOT NULL,
+    updated_at        REAL    NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+_SELECT = (
+    "SELECT messages, replies, errors, llm_calls, compactions, prompt_tokens,"
+    " completion_tokens, tool_calls, first_seen, updated_at FROM channel_stats"
+)
 
 
 def _ram_mb() -> float:
@@ -24,10 +49,6 @@ def _ram_mb() -> float:
         return rss / scale
     except Exception:
         return 0.0
-
-
-def _safe_key(key: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", key)[:80]
 
 
 @dataclass
@@ -93,51 +114,95 @@ class ChannelStats:
 
 
 class Stats:
-    """Per-channel stats with optional JSON persistence; process-level info in render()."""
+    """Per-channel stats with optional SQLite persistence; process-level info in render()."""
 
-    def __init__(self, dir: Path | None = None):
-        self.dir = dir  # None = keep stats in memory only
+    def __init__(self, db: Path | None = None):
+        self.db = db  # None = keep stats in memory only
         self.started_at = time.time()
         self._channels: dict[str, ChannelStats] = {}
+        self._conn: sqlite3.Connection | None = None
+        if db is not None:
+            db = Path(db)
+            db.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(db)
+            self._conn.executescript(_SCHEMA)
+            self._migrate_legacy(db.parent / "stats")
 
-    def _file(self, key: str) -> Path:
-        return self.dir / f"{_safe_key(key)}.json"
+    # ---- persistence -------------------------------------------------------
+
+    def _migrate_legacy(self, legacy_dir: Path) -> None:
+        """One-time import of the old per-channel JSON files (default state/stats/)."""
+        done = self._conn.execute(
+            "SELECT value FROM meta WHERE key='stats_json_migrated'").fetchone()
+        if done:
+            return
+        files = sorted(legacy_dir.glob("*.json")) if legacy_dir.is_dir() else []
+        for f in files:
+            try:
+                cs = ChannelStats.from_json(json.loads(f.read_text(encoding="utf-8")))
+            except Exception as e:
+                log.warning("stats: skipping legacy %s (%s)", f.name, e)
+                continue
+            self._upsert(f.stem, cs)
+            f.rename(f.with_suffix(".json.imported"))
+        if files:
+            log.info("stats: migrated %d legacy json file(s) from %s", len(files), legacy_dir)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('stats_json_migrated', ?)",
+            (str(time.time()),))
+        self._conn.commit()
+
+    def _upsert(self, key: str, cs: ChannelStats) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO channel_stats VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (key, cs.messages, cs.replies, cs.errors, cs.llm_calls, cs.compactions,
+             cs.prompt_tokens, cs.completion_tokens, json.dumps(dict(cs.tool_calls)),
+             cs.first_seen, cs.updated_at))
+        self._conn.commit()
+
+    def _row_to_cs(self, row: tuple) -> ChannelStats:
+        return ChannelStats(
+            messages=row[0], replies=row[1], errors=row[2], llm_calls=row[3],
+            compactions=row[4], prompt_tokens=row[5], completion_tokens=row[6],
+            tool_calls=Counter(json.loads(row[7])),
+            first_seen=row[8], updated_at=row[9])
+
+    def _load_row(self, key: str) -> ChannelStats | None:
+        row = self._conn.execute(_SELECT + " WHERE channel_key=?", (key,)).fetchone()
+        return None if row is None else self._row_to_cs(row)
+
+    # ---- public API --------------------------------------------------------
 
     def for_channel(self, key: str) -> ChannelStats:
         if key not in self._channels:
             cs = ChannelStats()
-            if self.dir is not None:
-                f = self._file(key)
-                if f.exists():
-                    try:
-                        cs = ChannelStats.from_json(json.loads(f.read_text(encoding="utf-8")))
-                    except Exception:
-                        log.warning("could not load stats for %s; starting fresh", key)
+            if self._conn is not None:
+                loaded = self._load_row(key)
+                if loaded is not None:
+                    cs = loaded
             self._channels[key] = cs
         return self._channels[key]
 
     def save(self, key: str) -> None:
-        if self.dir is None or key not in self._channels:
+        if self._conn is None or key not in self._channels:
             return
         cs = self._channels[key]
         cs.updated_at = time.time()
-        f = self._file(key)
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(cs.to_json(), ensure_ascii=False), encoding="utf-8")
+        self._upsert(key, cs)
 
     def totals(self) -> ChannelStats:
         t = ChannelStats()
-        if self.dir is not None:  # include channels not touched this session
-            for f in self.dir.glob("*.json"):
-                t.merge(self.for_channel(f.stem))
+        if self._conn is not None:  # include channels not touched this session
+            for row in self._conn.execute(_SELECT):
+                t.merge(self._row_to_cs(row))
         else:
             for cs in self._channels.values():
                 t.merge(cs)
         return t
 
     def channel_count(self) -> int:
-        if self.dir is not None:
-            return len(list(self.dir.glob("*.json")))
+        if self._conn is not None:
+            return int(self._conn.execute("SELECT COUNT(*) FROM channel_stats").fetchone()[0])
         return len(self._channels)
 
     def render(self, model: str = "?", current: str | None = None) -> str:

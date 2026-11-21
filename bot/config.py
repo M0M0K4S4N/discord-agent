@@ -75,7 +75,7 @@ class SessionsCfg:
 @dataclass
 class StatsCfg:
     enabled: bool = True
-    dir: str = "state/stats"  # relative to config root; one JSON file per channel
+    db: str = "state/stats.db"  # relative to config root; SQLite, one row per channel
 
 
 @dataclass
@@ -110,7 +110,7 @@ class CatchupCfg:
 @dataclass
 class RemindersCfg:
     enabled: bool = True
-    file: str = "reminders.json"  # relative to state dir; pending reminders survive restarts
+    db: str = "state/reminders.db"  # relative to config root; pending reminders survive restarts
     tz: str = "Asia/Bangkok"      # localizes bare datetimes the model passes to remind
     max_pending: int = 20         # cap on stored reminders; further remind calls fail
     poll_s: int = 20              # scheduler wake-up granularity in seconds
@@ -130,7 +130,7 @@ class Config:
     sessions: SessionsCfg
     state_dir: Path
     stats: StatsCfg
-    stats_dir: Path
+    stats_db: Path
     webui: WebUICfg
     skills_dirs: list[Path]
     mcp_servers: dict[str, dict]
@@ -202,7 +202,7 @@ def load_config(path: str | Path) -> Config:
         sessions=sess,
         state_dir=root / sess.dir,
         stats=st,
-        stats_dir=root / st.dir,
+        stats_db=root / st.db,
         webui=wui,
         skills_dirs=skills_dirs,
         mcp_servers=mcp_servers,

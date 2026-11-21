@@ -14,7 +14,7 @@ def make_registry(tmp_path, tools_cfg: ToolsCfg | None = None):
         tools=tools_cfg or ToolsCfg(), identity=IdentityCfg(ws / "SYSTEM.md", ws / "SOUL.md"),
         memory=MemoryCfg(),
         sessions=SessionsCfg(), state_dir=ws / "state",
-        stats=StatsCfg(), stats_dir=ws / "state/stats",
+        stats=StatsCfg(), stats_db=ws / "state/stats.db",
         webui=WebUICfg(),
         skills_dirs=[], mcp_servers={}, workspace=ws,
     )
