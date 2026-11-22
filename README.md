@@ -184,6 +184,57 @@ reminders:
   poll_s: 20         # scheduler granularity (seconds)
 ```
 
+## Plugins
+
+Plugins are Python packages under `plugins/<name>/` that run **in-process** and add
+new tools to the agent. Unlike skills (instructions) or MCP servers (external
+processes), a plugin can register OpenAI tool schemas, run background tasks and
+observe messages — through a capability-scoped `PluginContext` (a log channel, a
+data dir jailed to `plugins/<name>/`, and its own `plugins.config.<name>` dict;
+no gateway, no discord, no config tokens).
+
+The agent can **write plugins itself**: ask it for a capability and it uses
+`plugin_create` (files are syntax-checked before writing, hot-loaded, and any
+`SyntaxError`/traceback comes back to the model so it can fix and retry),
+`plugin_read`, `plugin_list`, `plugin_reload`, `plugin_delete`.
+`plugins/hello/` is a bundled template the agent starts from.
+
+```python
+# plugins/<name>/main.py — must define class Plugin
+from bot.plugin_api import Plugin as BasePlugin, PluginTool
+
+class Plugin(BasePlugin):
+    def tools(self):
+        return [PluginTool(name="my_tool", description="...",
+                           parameters={"type": "object", "properties": {}},
+                           handler=self._run)]   # handler(args, session) -> str
+    def setup(self): ...      # once after load; raising fails the load
+    def teardown(self): ...   # on unload/reload/shutdown — stop what you started
+    def tasks(self): ...      # async loops, started after READY, cancelled on unload
+    def on_message(self, author, text): ...  # observer for messages the bot answers
+```
+
+- `plugin.yaml` (`api_version: 1`, `entry: main.py`) is auto-created on create;
+  a version mismatch refuses the load with a clear message instead of crashing.
+- Failure isolation: a plugin that fails to load is disabled with its traceback
+  in `plugin_list` — the bot boots normally without it. `unload`/`reload` run
+  `teardown()` and cancel background tasks before the fresh load.
+- `/plugins list|reload|approve` (admin) manages plugins from Discord;
+  `plugins.auto_approve: false` holds agent-created plugins until you approve.
+- Security: plugins are admin-approved code in your own process — they can do
+  anything Python can. Only install plugins you (or the agent under your
+  approval) wrote; treat `auto_approve` accordingly.
+
+```yaml
+plugins:
+  enabled: true
+  auto_approve: true       # false = wait for /plugins approve
+  disabled: []             # plugin names to skip at load
+  config:                  # per-plugin settings -> ctx.config
+    my_plugin:
+      city: Bangkok
+```
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
@@ -215,12 +266,15 @@ Optional local config editor (`webui.enabled: true` in config.yaml, default off)
 - `/compact` — compress this channel's history into a summary now (admin)
 - `/reset` — clear this channel's conversation memory (RAM + `state/` file)
 - `/reload` — re-read config.yaml, skills and MCP servers (admin)
+- `/plugins <list|reload|approve> [name]` — manage plugins (admin)
 
 ## Security notes
 
 - Set `discord.allow_users` to lock the bot to specific people; `allow_guilds` limits servers.
 - `run_shell` is disabled by default; when enabled it is admin-only and jailed to `workspace/`.
 - MCP servers can execute arbitrary code — only add servers you trust.
+- Plugins are arbitrary Python in your own process — only approve plugins you
+  trust (`plugins.auto_approve: false` requires explicit approval per plugin).
 - File tools are path-jailed to `workspace/` and cannot escape it.
 
 ## Tests
@@ -235,4 +289,6 @@ sessions (disk round-trip, restore, reset, disable),
 vision payloads (base64 parts, size/count caps, non-image notes),
 reply-to context prefixes, stats counters,
 agent loop (tool calls, history trim, iteration cap),
-tool dispatch (file jail, admin gate), and a real MCP stdio round-trip (spawn → list → call → reload → call).
+tool dispatch (file jail, admin gate), sqlite stats/reminders stores with legacy
+json migration, plugin lifecycle (load/reload/teardown, approval gate, caps,
+failure isolation), and a real MCP stdio round-trip (spawn → list → call → reload → call).
