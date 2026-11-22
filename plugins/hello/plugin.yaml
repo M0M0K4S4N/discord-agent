@@ -1,0 +1,3 @@
+# Example plugin — the smallest working template for agent-created plugins.
+api_version: 1
+entry: main.py

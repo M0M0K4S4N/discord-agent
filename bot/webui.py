@@ -60,6 +60,8 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("reminders", "enabled", "bool", "Reminders (needs restart)"),
     ("reminders", "tz", "str", "Reminder timezone (bare times)"),
     ("reminders", "max_pending", "int", "Max pending reminders"),
+    ("plugins", "enabled", "bool", "Plugins (restart to apply)"),
+    ("plugins", "auto_approve", "bool", "Auto-approve agent-created plugins"),
     ("webui", "enabled", "bool", "Web UI (restart to apply)"),
     ("webui", "host", "str", "Web UI host (restart to apply)"),
     ("webui", "port", "int", "Web UI port (restart to apply)"),
@@ -223,6 +225,7 @@ const SECTIONS = {
   compression: {icon:'\\u{1F4E6}', title:'Compression',  desc:'Auto context compaction'},
   catchup:     {icon:'📬', title:'Catch-up',     desc:'Digest messages sent while offline'},
   reminders:   {icon:'⏰', title:'Reminders',    desc:'Chat-set scheduled nudges'},
+  plugins:     {icon:'🧩', title:'Plugins',      desc:'Agent-written in-process extensions'},
   webui:       {icon:'\\u{1F310}', title:'Web UI',       desc:'This dashboard (restart to apply)'},
 };
 const TABS = {

@@ -14,6 +14,7 @@ from bot.history import History
 from bot.identity import IdentityStore
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
+from bot.plugins import PluginManager
 from bot.reminders import Reminders
 from bot.skills import SkillRegistry
 from bot.stats import Stats
@@ -53,6 +54,14 @@ def main() -> None:
         reminders = Reminders(rem_path, cfg.reminders)
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills,
                                         mcp=mcp, reminders=reminders))
+    plugins: PluginManager | None = None
+    n_plugins = 0
+    if cfg.plugins.enabled:
+        plug_dir = cfg.config_root / cfg.plugins.dir
+        plug_dir.mkdir(parents=True, exist_ok=True)
+        plugins = PluginManager(plug_dir, cfg.plugins, registry)
+        registry.ctx.plugins = plugins
+        n_plugins = len(plugins.discover())
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
     stats = Stats(cfg.stats_db if cfg.stats.enabled else None)
@@ -71,8 +80,8 @@ def main() -> None:
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
     log.info(
-        "starting: %d skills, %d mcp servers, model=%s @ %s",
-        n_skills, len(cfg.mcp_servers), cfg.llm.model, cfg.llm.base_url,
+        "starting: %d skills, %d mcp servers, %d plugins, model=%s @ %s",
+        n_skills, len(cfg.mcp_servers), n_plugins, cfg.llm.model, cfg.llm.base_url,
     )
     bot.run(cfg.bot_token, log_handler=None)
 
