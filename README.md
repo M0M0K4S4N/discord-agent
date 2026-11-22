@@ -12,6 +12,7 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
 - **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
 - **Auto-compaction** — when the prompt passes `compression.threshold` of the context window, old messages are folded into a rolling summary by one LLM call; `/compact` triggers it manually (admin)
+- **Catch-up digest** — on reconnect the bot reads what was posted while it was offline and answers each channel once with a combined reply
 - **Usage stats** — `/stats` shows messages/replies/LLM calls/tokens/tool calls since startup (admin)
 
 No queue, no server: sessions are plain JSON files, memory is a markdown file, and the only
@@ -131,6 +132,33 @@ compression:
   threshold: 0.5          # start folding at 50% of the window
   context_length: 128000  # set to your model's real context window
   protect_last_n: 20      # recent messages kept verbatim
+```
+
+## Catch-up digest
+
+Discord's gateway does not replay events after a disconnect, so on the first
+READY after startup the bot walks its channels and reads what it missed via
+the REST history API. Scope:
+
+- guild **text channels** — only messages that @mention the bot;
+- **threads** the bot has ever replied in (active or archived) — every user message;
+- **DM channels** the bot has ever replied in — every user message.
+
+All missed messages are folded into the channel session as a single prompt and
+answered with **one reply per channel** — a digest, not a replay. Each missed
+message is also archived to the history log with its original timestamp, so
+`/search` finds it. A per-channel progress marker (`catchup_progress` in
+`history.db`) means messages are processed exactly once; the marker is seeded
+on the first run, so history from *before* catch-up was enabled is never
+replayed. Messages that arrive while the bot is online are answered by the
+normal pipeline and skipped by the digest.
+
+Requires the history log (progress lives there). Tune it:
+
+```yaml
+catchup:
+  enabled: true
+  max_per_channel: 50  # oldest first; the rest wait for the next catch-up
 ```
 
 ## Images

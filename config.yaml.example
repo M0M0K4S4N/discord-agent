@@ -51,6 +51,10 @@ compression:
   protect_last_n: 20         # recent messages always kept verbatim
   max_summary_input_chars: 100000  # cap on what the summarizer sees (per compaction)
 
+catchup:
+  enabled: false          # digest messages posted while the bot was offline (needs history)
+  max_per_channel: 50     # oldest first; the rest are read on the next catch-up
+
 webui:
   enabled: false          # local web UI for editing config (form + raw)
   host: 127.0.0.1         # keep loopback unless you also set a token
