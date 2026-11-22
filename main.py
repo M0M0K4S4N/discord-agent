@@ -48,14 +48,14 @@ def main() -> None:
     mcp = MCPManager(cfg.mcp_servers, tool_timeout_s=cfg.agent.tool_timeout_s)
     reminders: Reminders | None = None
     if cfg.reminders.enabled:
-        rem_path = cfg.state_dir / cfg.reminders.file
+        rem_path = cfg.config_root / cfg.reminders.db
         rem_path.parent.mkdir(parents=True, exist_ok=True)
         reminders = Reminders(rem_path, cfg.reminders)
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills,
                                         mcp=mcp, reminders=reminders))
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
-    stats = Stats(cfg.stats_dir if cfg.stats.enabled else None)
+    stats = Stats(cfg.stats_db if cfg.stats.enabled else None)
     state_dir = cfg.state_dir if cfg.sessions.enabled else None
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)

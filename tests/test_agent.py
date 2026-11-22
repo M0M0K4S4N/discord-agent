@@ -32,7 +32,7 @@ def make_setup(tmp_path, agent_cfg: AgentCfg | None = None):
         identity=IdentityCfg(tmp_path / "SYSTEM.md", tmp_path / "SOUL.md"),
         memory=MemoryCfg(),
         sessions=SessionsCfg(), state_dir=tmp_path / "state",
-        stats=StatsCfg(), stats_dir=tmp_path / "state/stats",
+        stats=StatsCfg(), stats_db=tmp_path / "state/stats.db",
         webui=WebUICfg(),
         skills_dirs=[skills_dir], mcp_servers={}, workspace=tmp_path / "ws",
     )

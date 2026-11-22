@@ -38,7 +38,7 @@ sessions:
 
 stats:
   enabled: true           # per-channel usage counters shown by /stats
-  dir: state/stats        # relative to this config file; one JSON per channel, survives restarts
+  db: state/stats.db      # relative to this config file; SQLite, survives restarts
 
 history:
   enabled: true              # permanent SQLite log for /search — survives /reset and restarts
@@ -57,7 +57,7 @@ catchup:
 
 reminders:
   enabled: true           # chat-set reminders via the remind tools (survive restarts)
-  file: reminders.json    # under the state dir
+  db: state/reminders.db  # relative to this config file; SQLite
   tz: Asia/Bangkok        # bare datetimes the model passes get this timezone
   max_pending: 20         # cap on stored reminders; more remind calls fail
   poll_s: 20              # scheduler wake-up granularity (seconds)

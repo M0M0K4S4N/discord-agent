@@ -47,7 +47,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("sessions", "enabled", "bool", "Session persistence"),
     ("sessions", "dir", "str", "Sessions dir"),
     ("stats", "enabled", "bool", "Usage stats"),
-    ("stats", "dir", "str", "Stats dir"),
+    ("stats", "db", "str", "Stats db (SQLite)"),
     ("history", "enabled", "bool", "History log (/search)"),
     ("history", "db", "str", "History SQLite path"),
     ("compression", "enabled", "bool", "Auto-compaction"),
