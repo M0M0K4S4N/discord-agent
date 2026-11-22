@@ -161,6 +161,29 @@ catchup:
   max_per_channel: 50  # oldest first; the rest wait for the next catch-up
 ```
 
+## Reminders
+
+The model can schedule reminders through chat: "remind me in 20 minutes",
+"ping me tomorrow 9am", "ตื่นนอน 7 โมง". Three tools are exposed — `remind`,
+`remind_list`, `remind_cancel` — and a bundled skill (`skills/reminders/`)
+teaches the model how to turn conversational time into precise ISO datetimes.
+
+- Reminders are stored in `state/reminders.json` and **survive restarts**;
+  anything that came due while the bot was offline fires right after boot with
+  a `(late)` prefix.
+- They fire in the channel where they were created, rendered with
+  `fire_template` (`{mention}` = `<@user>` of whoever asked, or empty).
+- A cap (`max_pending`) bounds the store; when it is full `remind` fails and
+  the model is told to cancel one first.
+
+```yaml
+reminders:
+  enabled: true
+  tz: Asia/Bangkok   # bare datetimes the model passes get this timezone
+  max_pending: 20
+  poll_s: 20         # scheduler granularity (seconds)
+```
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,

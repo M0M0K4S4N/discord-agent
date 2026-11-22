@@ -126,12 +126,35 @@ class AgentBot(discord.Client):
     async def on_ready(self) -> None:
         log.info("connected as %s", self.user)
         self.catchup.start()  # once per process; run() checks the config
+        rem = self.registry.ctx.reminders
+        if rem is not None:
+            rem.start()  # fires anything that came due while offline (late prefix)
 
     async def close(self) -> None:
+        rem = self.registry.ctx.reminders
+        if rem is not None:
+            rem.stop()
         if self.webui is not None:
             await self.webui.stop()
         await self.mcp.close()
         await super().close()
+
+    async def send_to_channel(self, channel_id: str, text: str) -> bool:
+        """Delivery target for the reminder scheduler; tolerant to dead channels."""
+        try:
+            ch = self.get_channel(int(channel_id))
+            if ch is None:
+                ch = await self.fetch_channel(int(channel_id))
+        except (ValueError, discord.HTTPException):
+            return False
+        if not isinstance(ch, discord.abc.Messageable):
+            return False
+        try:
+            for chunk in _split_message(text):
+                await ch.send(chunk)
+            return True
+        except discord.HTTPException:
+            return False
 
     def _is_admin(self, user_id: int) -> bool:
         return user_id in self._admin_ids
@@ -255,7 +278,8 @@ class AgentBot(discord.Client):
                 payload = await build_message_payload(
                     text, message.attachments,
                     self.cfg.discord.max_image_mb, self.cfg.discord.max_images)
-                reply = await self.agent.run(str(target.id), payload, is_admin=is_admin)
+                reply = await self.agent.run(str(target.id), payload, is_admin=is_admin,
+                                             user_id=str(message.author.id))
             except Exception as e:
                 log.exception("agent run failed")
                 reply = f"⚠️ agent error: `{e}`"

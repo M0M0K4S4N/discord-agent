@@ -108,6 +108,17 @@ class CatchupCfg:
 
 
 @dataclass
+class RemindersCfg:
+    enabled: bool = True
+    file: str = "reminders.json"  # relative to state dir; pending reminders survive restarts
+    tz: str = "Asia/Bangkok"      # localizes bare datetimes the model passes to remind
+    max_pending: int = 20         # cap on stored reminders; further remind calls fail
+    poll_s: int = 20              # scheduler wake-up granularity in seconds
+    fire_template: str = "⏰ {mention} {text}"  # {mention} = <@user> or empty
+    late_prefix: str = "(late — fired after restart) "
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -128,6 +139,7 @@ class Config:
     history: HistoryCfg = field(default_factory=HistoryCfg)
     compression: CompressionCfg = field(default_factory=CompressionCfg)
     catchup: CatchupCfg = field(default_factory=CatchupCfg)
+    reminders: RemindersCfg = field(default_factory=RemindersCfg)
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -174,6 +186,7 @@ def load_config(path: str | Path) -> Config:
     hist = HistoryCfg(**_pick(HistoryCfg, _section(data, "history")))
     comp = CompressionCfg(**_pick(CompressionCfg, _section(data, "compression")))
     catch = CatchupCfg(**_pick(CatchupCfg, _section(data, "catchup")))
+    rem = RemindersCfg(**_pick(RemindersCfg, _section(data, "reminders")))
 
     return Config(
         bot_token=token,
@@ -198,4 +211,5 @@ def load_config(path: str | Path) -> Config:
         history=hist,
         compression=comp,
         catchup=catch,
+        reminders=rem,
     )

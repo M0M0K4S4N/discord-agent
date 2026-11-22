@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
@@ -14,6 +15,7 @@ import httpx
 
 from .config import Config
 from .mcp_bridge import MCPManager
+from .reminders import Reminders
 from .skills import SkillRegistry
 
 UA = "Mozilla/5.0 (compatible; discord-agent-bot/0.1)"
@@ -25,6 +27,30 @@ class ToolContext:
     workspace: Path
     skills: SkillRegistry
     mcp: MCPManager
+    reminders: Reminders | None = None  # None = reminders disabled
+
+
+@dataclass(frozen=True)
+class ToolSession:
+    """Per-run channel context so tools can act on the current conversation."""
+    session_key: str
+    user_id: str | None = None
+
+
+_TOOL_SESSION: ContextVar[ToolSession | None] = ContextVar("tool_session", default=None)
+
+
+def set_tool_session(session: ToolSession):
+    """Scope the current async task's tool calls to a channel (returns a token)."""
+    return _TOOL_SESSION.set(session)
+
+
+def reset_tool_session(token) -> None:
+    _TOOL_SESSION.reset(token)
+
+
+def current_tool_session() -> ToolSession | None:
+    return _TOOL_SESSION.get()
 
 
 @dataclass
@@ -176,6 +202,48 @@ async def _memory_write(ctx: ToolContext, content: str) -> str:
     return f"memory saved ({len(content)} chars)"
 
 
+# ---------- reminders ----------
+
+async def _remind(ctx: ToolContext, due, text: str, channel_id: str | None = None) -> str:
+    store = ctx.reminders
+    if store is None:
+        return "ERROR: reminders are disabled (reminders.enabled)"
+    sess = current_tool_session()
+    raw = str(channel_id or "")
+    digits = re.sub(r"\D", "", raw)  # tolerate "<#123>", "channel 123"; reject words like "this"
+    ch = digits or (sess.session_key if sess else "")
+    if not ch:
+        return "ERROR: cannot determine the channel — pass the numeric channel id or omit channel_id"
+    try:
+        due_ts = store.parse_due(due)
+    except ValueError as e:
+        return f"ERROR: bad 'due' ({e})"
+    try:
+        r = store.add(ch, str(text), due_ts, user_id=sess.user_id if sess else None)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    return (f"scheduled reminder #{r.id} — fires <t:{int(r.due)}:R> "
+            f"(unix {int(r.due)}) in channel {r.channel_id}")
+
+
+async def _remind_list(ctx: ToolContext) -> str:
+    if ctx.reminders is None:
+        return "ERROR: reminders are disabled (reminders.enabled)"
+    items = ctx.reminders.pending()
+    if not items:
+        return "(no pending reminders)"
+    return "\n".join(
+        f"#{r.id} — due <t:{int(r.due)}:R> (unix {int(r.due)}): {r.text}" for r in items
+    )
+
+
+async def _remind_cancel(ctx: ToolContext, id: str) -> str:
+    if ctx.reminders is None:
+        return "ERROR: reminders are disabled (reminders.enabled)"
+    return (f"cancelled reminder #{id}" if ctx.reminders.cancel(str(id))
+            else f"no pending reminder #{id} (use remind_list)")
+
+
 # ---------- registry ----------
 
 _OBJ_SCHEMA = {"type": "object", "properties": {}}
@@ -247,6 +315,33 @@ class ToolRegistry:
                                            "workdir": {"type": "string", "default": "."}},
                             "required": ["command"], "additionalProperties": False},
                            _run_shell, admin_only=True))
+        if self.ctx.cfg.reminders.enabled and self.ctx.reminders is not None:
+            self._add(Tool(
+                "remind",
+                "Schedule a reminder that will be posted back into a channel at a specific "
+                "time. 'due' = unix seconds or ISO 8601 datetime (include the UTC offset; "
+                "bare local times use the server timezone).",
+                {"type": "object",
+                 "properties": {"due": {"type": ["string", "number"],
+                                        "description": "ISO 8601 datetime or unix seconds"},
+                                "text": {"type": "string",
+                                         "description": "short message shown when it fires"},
+                                "channel_id": {"type": "string",
+                                               "description": "numeric Discord channel id; OMIT to use the current channel"}},
+                 "required": ["due", "text"], "additionalProperties": False},
+                _remind))
+            self._add(Tool(
+                "remind_list",
+                "List every pending reminder (id, fire time, text)",
+                {"type": "object", "properties": {}, "additionalProperties": False},
+                _remind_list))
+            self._add(Tool(
+                "remind_cancel",
+                "Cancel a pending reminder by its id",
+                {"type": "object",
+                 "properties": {"id": {"type": "string", "description": "reminder id"}},
+                 "required": ["id"], "additionalProperties": False},
+                _remind_cancel))
         for schema, route in self.ctx.mcp.tool_defs():
             name = schema["function"]["name"]
             server, tool_name = route
