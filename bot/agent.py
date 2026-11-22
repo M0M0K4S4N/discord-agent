@@ -304,10 +304,18 @@ class Agent:
                                 "content": out[: self.cfg.max_tool_output_chars]}
                     msgs.append(tool_msg)
                     self._log_msg(session_key, tool_msg)
+            # Tool budget exhausted: one final call with tools disabled so the
+            # user still gets a real answer built from what was gathered.
+            result = await self.llm.chat(msgs, None)
+            reply = (result.content or "").strip() or "(stopped: too many tool iterations)"
+            msgs.append({"role": "assistant", "content": reply})
+            self._log_msg(session_key, msgs[-1])
+            self._trim(msgs)
             self._save(session_key)
             if cs is not None:
+                cs.replies += 1
                 self.stats.save(session_key)
-            return "(stopped: too many tool iterations)"
+            return reply
         finally:
             reset_tool_session(token)
 
