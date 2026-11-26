@@ -235,6 +235,33 @@ plugins:
       city: Bangkok
 ```
 
+## Knowledge base
+
+A shared reference library stored in `state/knowledge.db` (SQLite + **FTS5 with the trigram
+tokenizer**, so Thai text without spaces and English both match by substring — no extra
+dependency, no tokenizer to install). The agent searches it before answering questions about
+this server, projects or procedures, and can add docs itself when someone shares reference
+material.
+
+```yaml
+knowledge:
+  enabled: true
+  db: state/knowledge.db
+  import_dirs: ["knowledge"]   # drop *.md / *.txt here; imported on boot and /reload
+  max_doc_chars: 200000
+  search_limit: 5
+```
+
+Tools: `kb_search(query, limit?)`, `kb_get(id)`, `kb_add(title, content, tags?, source?)`,
+`kb_list(limit?)`, `kb_delete(id)` (admin-only). Passing the same `source` to `kb_add`
+updates that doc instead of creating a duplicate — handy after a correction.
+
+Files under `knowledge/` are upserted by path on boot and on `/reload`: unchanged files are
+skipped, edited files are re-indexed, and the file's first `# heading` becomes the title.
+The web dashboard's **Knowledge** tab uses the same index for search and preview, and
+`/api/status` reports the doc count. Docs the agent saves at runtime live only in the DB —
+back up `state/knowledge.db` to keep them.
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
