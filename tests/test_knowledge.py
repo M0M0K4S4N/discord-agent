@@ -344,3 +344,25 @@ def test_webui_kb_upload_and_list(tmp_path, monkeypatch):
             await runner.cleanup()
 
     asyncio.run(flow())
+
+
+def test_delete_removes_the_imported_file(tmp_path):
+    inbox = tmp_path / "inbox"
+    store = KnowledgeStore(tmp_path / "kb.db", import_dirs=[inbox])
+    doc = store.save_upload("gone.md", b"# Gone\nwill vanish", 10_000)
+    assert (inbox / "gone.md").exists()
+
+    assert store.delete(doc["id"]) is True
+    assert not (inbox / "gone.md").exists(), "reload would import the doc back"
+    assert store.import_dirs_now() == (0, 0, 0)
+    assert store.count() == 0
+
+
+def test_delete_keeps_files_outside_import_dirs(tmp_path):
+    outside = tmp_path / "elsewhere.md"
+    outside.write_text("# Outside\nkeep me", encoding="utf-8")
+    store = KnowledgeStore(tmp_path / "kb.db", import_dirs=[tmp_path / "inbox"])
+    doc = store.add("Outside", outside.read_text(), source=str(outside))
+
+    assert store.delete(doc) is True
+    assert outside.exists()

@@ -101,14 +101,41 @@ class KnowledgeStore:
         self.conn.commit()
         return int(cur.lastrowid)
 
+    def _imported_path(self, source: str) -> Path | None:
+        """The file behind a doc, when it lives inside one of the import dirs."""
+        if not source:
+            return None
+        try:
+            p = Path(source).resolve()
+        except OSError:
+            return None
+        for d in self.import_dirs:
+            try:
+                p.relative_to(Path(d).resolve())
+            except (ValueError, OSError):
+                continue
+            return p if p.is_file() else None
+        return None
+
     def delete(self, doc_id: int | str) -> bool:
         try:
             doc_id = int(doc_id)
         except (TypeError, ValueError):
             return False
+        row = self.conn.execute("SELECT source FROM docs WHERE id = ?", (doc_id,)).fetchone()
         cur = self.conn.execute("DELETE FROM docs WHERE id = ?", (doc_id,))
         self.conn.commit()
-        return cur.rowcount > 0
+        if cur.rowcount <= 0:
+            return False
+        path = self._imported_path(row["source"] if row else "")
+        if path is not None:
+            # otherwise the next /reload would import the doc straight back
+            try:
+                path.unlink()
+                log.info("knowledge: removed %s with doc %d", path, doc_id)
+            except OSError as e:
+                log.warning("knowledge: deleted doc %d but could not remove %s: %s", doc_id, path, e)
+        return True
 
     def import_dirs_now(self) -> tuple[int, int, int]:
         """Scan import dirs and upsert *.md/*.txt by path. Returns (added, updated, skipped)."""
