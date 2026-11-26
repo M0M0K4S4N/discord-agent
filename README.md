@@ -264,7 +264,9 @@ The dashboard's **Knowledge** tab manages the library end to end: drop `*.md` / 
 files (or pick them) and press **Upload** — each file is written into `knowledge/` and
 indexed immediately; the same name overwrites, so re-uploading a fixed doc updates it in
 place. Below it, **Browse** lists the newest docs or searches the index, and every row has
-a **Delete** button (the open doc has one too). Endpoints behind the buttons:
+a **Delete** button (the open doc has one too) — deleting a doc that came from `knowledge/`
+removes the file as well, so it does not reappear on the next reload. Endpoints behind the
+buttons:
 `GET /api/kb/list`, `POST /api/kb/upload` (multipart field `file`), `GET /api/kb/doc`,
 `POST /api/kb/delete`; `/api/status` reports the doc count. Uploads are capped per file by
 `knowledge.max_upload_mb` and by `max_doc_chars` on ingest — docs the agent saves at runtime
