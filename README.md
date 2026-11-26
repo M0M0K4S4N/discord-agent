@@ -249,6 +249,7 @@ knowledge:
   db: state/knowledge.db
   import_dirs: ["knowledge"]   # drop *.md / *.txt here; imported on boot and /reload
   max_doc_chars: 200000
+  max_upload_mb: 8             # per-file cap for dashboard uploads
   search_limit: 5
 ```
 
@@ -258,9 +259,16 @@ updates that doc instead of creating a duplicate — handy after a correction.
 
 Files under `knowledge/` are upserted by path on boot and on `/reload`: unchanged files are
 skipped, edited files are re-indexed, and the file's first `# heading` becomes the title.
-The web dashboard's **Knowledge** tab uses the same index for search and preview, and
-`/api/status` reports the doc count. Docs the agent saves at runtime live only in the DB —
-back up `state/knowledge.db` to keep them.
+
+The dashboard's **Knowledge** tab manages the library end to end: drop `*.md` / `*.txt`
+files (or pick them) and press **Upload** — each file is written into `knowledge/` and
+indexed immediately; the same name overwrites, so re-uploading a fixed doc updates it in
+place. Below it, **Browse** lists the newest docs or searches the index, and every row has
+a **Delete** button (the open doc has one too). Endpoints behind the buttons:
+`GET /api/kb/list`, `POST /api/kb/upload` (multipart field `file`), `GET /api/kb/doc`,
+`POST /api/kb/delete`; `/api/status` reports the doc count. Uploads are capped per file by
+`knowledge.max_upload_mb` and by `max_doc_chars` on ingest — docs the agent saves at runtime
+live only in the DB, so back up `state/knowledge.db` to keep them.
 
 ## Images
 
