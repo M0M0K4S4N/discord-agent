@@ -296,10 +296,18 @@ class AgentBot(discord.Client):
             plug_summary = plug.reload_all()
         else:
             plug_summary = "off"
+        kb = self.registry.ctx.knowledge
+        if kb is not None:
+            kb.import_dirs = [cfg.config_root / str(d) for d in cfg.knowledge.import_dirs]
+            added, updated, _ = kb.import_dirs_now()
+            kb_summary = f"{kb.count()} docs (+{added} new, ~{updated} updated)"
+        else:
+            kb_summary = "off"
         mcp_summary = ", ".join(f"{k}: {v}" for k, v in mcp_status.items()) or "none"
         ident_summary = f"identity: {ident.label}" if ident is not None else "identity: off"
         return (f"reloaded ✅ — {n_skills} skills, {len(self.registry.tools)} tools "
-                f"| MCP: {mcp_summary} | plugins: {plug_summary} | {ident_summary}")
+                f"| MCP: {mcp_summary} | plugins: {plug_summary} "
+                f"| knowledge: {kb_summary} | {ident_summary}")
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or self.user is None:

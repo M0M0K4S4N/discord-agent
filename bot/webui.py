@@ -62,6 +62,10 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("reminders", "max_pending", "int", "Max pending reminders"),
     ("plugins", "enabled", "bool", "Plugins (restart to apply)"),
     ("plugins", "auto_approve", "bool", "Auto-approve agent-created plugins"),
+    ("knowledge", "enabled", "bool", "Knowledge base (restart to apply)"),
+    ("knowledge", "db", "str", "SQLite file (restart to apply)"),
+    ("knowledge", "search_limit", "int", "Default results per kb_search"),
+    ("knowledge", "max_doc_chars", "int", "Max chars stored per doc"),
     ("webui", "enabled", "bool", "Web UI (restart to apply)"),
     ("webui", "host", "str", "Web UI host (restart to apply)"),
     ("webui", "port", "int", "Web UI port (restart to apply)"),
@@ -161,6 +165,17 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   .brand { padding:0 10px 0 0; } aside .foot { display:none; }
   main { padding:16px; } .cards { grid-template-columns:1fr; }
 }
+.kb-bar { display:flex; gap:10px; }
+.kb-bar input { width:100%; max-width:none; }
+.kb-res { margin-top:12px; }
+.kb-hit { padding:10px 12px; border-radius:10px; background:var(--panel2); margin-top:8px; cursor:pointer; }
+.kb-hit:hover { box-shadow:inset 0 0 0 1px rgba(109,141,255,.45); }
+.kb-hit b { display:block; }
+.kb-hit small { color:var(--muted); font-size:11px; word-break:break-all; }
+.kb-hit div { color:var(--muted); font-size:12px; margin-top:4px; }
+.kb-body { white-space:pre-wrap; word-break:break-word; background:var(--panel2); color:var(--text);
+  border:1px solid var(--border); border-radius:10px; padding:14px; margin:0; font-size:12.5px;
+  max-height:60vh; overflow:auto; }
 </style>
 </head>
 <body>
@@ -172,6 +187,7 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   <a data-tab="form" class="active">&#128736;&#65039; Config</a>
   <a data-tab="raw">&#128196; Raw YAML</a>
   <a data-tab="info">&#128202; Status</a>
+  <a data-tab="kb">&#128218; Knowledge</a>
   <div class="foot">config file<br><code id="cfgpath">?</code></div>
 </aside>
 <main>
@@ -204,6 +220,25 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   <section data-tab="info">
     <div id="info"><div class="stat"><small>loading&hellip;</small></div></div>
   </section>
+
+  <section data-tab="kb">
+    <div class="card">
+      <div class="card-head"><span class="ico">&#128269;</span><div>
+        <h3>Search</h3><p>Full-text search &mdash; trigram index, so Thai and English both work</p></div></div>
+      <div class="kb-bar">
+        <input type="text" id="kbq" placeholder="words to look for">
+        <button class="btn" id="kbgo">Search</button>
+      </div>
+      <div id="kbres" class="kb-res"></div>
+    </div>
+    <div class="card" id="kbview-card" style="display:none;margin-top:14px;">
+      <div class="card-head"><span class="ico">&#128196;</span><div>
+        <h3 id="kbtitle">doc</h3><p id="kbmeta"></p></div>
+        <span class="spacer"></span>
+        <button class="btn ghost" id="kbdel">Delete</button></div>
+      <pre id="kbbody" class="kb-body"></pre>
+    </div>
+  </section>
 </main>
 <div id="toast"></div>
 <script>
@@ -226,12 +261,14 @@ const SECTIONS = {
   catchup:     {icon:'📬', title:'Catch-up',     desc:'Digest messages sent while offline'},
   reminders:   {icon:'⏰', title:'Reminders',    desc:'Chat-set scheduled nudges'},
   plugins:     {icon:'🧩', title:'Plugins',      desc:'Agent-written in-process extensions'},
+  knowledge:   {icon:'📚', title:'Knowledge',    desc:'Agent-searchable reference docs'},
   webui:       {icon:'\\u{1F310}', title:'Web UI',       desc:'This dashboard (restart to apply)'},
 };
 const TABS = {
   form: ['Config', 'Edit config.yaml below \\u2014 save, then <b>Reload bot</b> to apply (webui settings need a restart).'],
   raw:  ['Raw YAML', 'Edit the whole file \\u2014 validated before writing.'],
   info: ['Status', 'Live counters from the running bot.'],
+  kb:   ['Knowledge', 'Search the knowledge base the agent reads from &mdash; drop *.md/*.txt into <code>knowledge/</code> and press <b>Reload bot</b> to import.'],
 };
 
 let toastTimer;
@@ -307,6 +344,7 @@ document.querySelectorAll('aside a').forEach(a => a.addEventListener('click', ()
   $('#tabtitle').textContent = title;
   $('#tabdesc').innerHTML = desc;
   if (a.dataset.tab === 'info') loadInfo();
+  if (a.dataset.tab === 'kb') kbSearch();
 }));
 
 $('#save-form').addEventListener('click', async () => {
@@ -344,7 +382,7 @@ async function loadStatus() {
   $('#chip-model').textContent = j.model || '?';
   $('#chip-uptime').textContent = j.uptime || '\\u2014';
   $('#chip-tools').textContent = (j.tools !== undefined ? j.tools : '?') + ' tools';
-  const order = ['uptime', 'model', 'llm', 'tools', 'mcp servers', 'webui',
+  const order = ['uptime', 'model', 'llm', 'tools', 'mcp servers', 'knowledge docs', 'webui',
                  'messages', 'replies', 'llm calls', 'compactions', 'compaction',
                  'tokens in', 'tokens out', 'history messages'];
   const keys = Object.keys(j).sort((a, b) => {
@@ -355,6 +393,54 @@ async function loadStatus() {
     `<div class="stat"><small>${esc(k)}</small><b>${esc(String(j[k]))}</b></div>`).join('');
 }
 const loadInfo = loadStatus;
+
+let KBOPEN = null;
+async function kbSearch() {
+  const q = $('#kbq').value.trim();
+  try {
+    const j = await api('/api/kb/search?q=' + encodeURIComponent(q));
+    if (!j.results.length) {
+      $('#kbres').innerHTML = '<div class="kb-hit"><small>no matches</small></div>';
+      return;
+    }
+    $('#kbres').innerHTML = j.results.map(r =>
+      `<div class="kb-hit" data-id="${r.id}"><b>${esc(r.title)}</b>` +
+      `<small>${r.source ? esc(r.source) : 'manual'}</small>` +
+      `<div>${esc(r.snippet || '')}</div></div>`).join('');
+  } catch (e) { toast('search failed: ' + e.message, false); }
+}
+async function kbOpen(id) {
+  try {
+    const d = await api('/api/kb/doc?id=' + encodeURIComponent(id));
+    KBOPEN = d.id;
+    $('#kbtitle').textContent = d.title;
+    const bits = [`#${d.id}`, `${d.content.length} chars`, `updated ${d.updated_at}`];
+    if (d.source) bits.push(d.source);
+    if (d.tags) bits.push('tags: ' + d.tags);
+    $('#kbmeta').textContent = bits.join(' — ');
+    $('#kbbody').textContent = d.content;
+    $('#kbview-card').style.display = 'block';
+    $('#kbview-card').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  } catch (e) { toast('open failed: ' + e.message, false); }
+}
+$('#kbgo').addEventListener('click', kbSearch);
+$('#kbq').addEventListener('keydown', e => { if (e.key === 'Enter') kbSearch(); });
+$('#kbres').addEventListener('click', e => {
+  const hit = e.target.closest('.kb-hit');
+  if (hit && hit.dataset.id) kbOpen(hit.dataset.id);
+});
+$('#kbdel').addEventListener('click', async () => {
+  if (KBOPEN === null) return;
+  if (!confirm('Delete doc #' + KBOPEN + '?')) return;
+  try {
+    const j = await api('/api/kb/delete', {method: 'POST', body: JSON.stringify({id: KBOPEN})});
+    toast(j.deleted ? 'deleted' : 'not found', !!j.deleted);
+    $('#kbview-card').style.display = 'none';
+    KBOPEN = null;
+    kbSearch();
+    loadStatus().catch(() => {});
+  } catch (e) { toast('delete failed: ' + e.message, false); }
+});
 
 loadConfig().catch(e => toast('load failed: ' + e.message, false));
 loadStatus().catch(() => {});
@@ -450,7 +536,34 @@ class WebUI:
         app.router.add_post("/api/config/form", self._save_form)
         app.router.add_post("/api/reload", self._reload)
         app.router.add_get("/api/status", self._status)
+        app.router.add_get("/api/kb/search", self._kb_search)
+        app.router.add_get("/api/kb/doc", self._kb_doc)
+        app.router.add_post("/api/kb/delete", self._kb_delete)
         return app
+
+    def _kb(self):
+        return self.gateway.registry.ctx.knowledge
+
+    async def _kb_search(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        limit = int(request.query.get("limit") or self.gateway.cfg.knowledge.search_limit)
+        return web.json_response({"results": kb.search(request.query.get("q", ""), limit=limit)})
+
+    async def _kb_doc(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        doc = kb.get(request.query.get("id", "")) if kb is not None else None
+        if doc is None:
+            return web.json_response({"error": "no such doc"}, status=404)
+        return web.json_response(doc)
+
+    async def _kb_delete(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        body = await request.json()
+        return web.json_response({"deleted": kb.delete(body.get("id", "")), "count": kb.count()})
 
     async def _page(self, request: web.Request) -> web.Response:
         html = PAGE.replace("__FORM_FIELDS__", str([list(f) for f in FORM_FIELDS]))
@@ -499,6 +612,9 @@ class WebUI:
             "mcp servers": len(cfg.mcp_servers),
             "webui": f"http://{cfg.webui.host}:{cfg.webui.port}",
         }
+        kb = getattr(getattr(g.registry, "ctx", None), "knowledge", None)
+        if kb is not None:
+            info["knowledge docs"] = kb.count()
         stats = getattr(g.agent, "stats", None)
         if stats is not None:
             info["uptime"] = stats.uptime()
