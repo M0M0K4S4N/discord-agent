@@ -182,6 +182,33 @@ class KnowledgeStore:
                 "ORDER BY updated_at DESC LIMIT ?", (like, like, like, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    def get_by_source(self, source: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM docs WHERE source = ?", (source,)).fetchone()
+        return dict(row) if row else None
+
+    def save_upload(self, filename: str, data: bytes, max_bytes: int) -> dict:
+        """Write an uploaded file into the first import dir, then index it."""
+        name = Path(filename or "").name  # strip any client-supplied path
+        if not name or name.startswith("."):
+            raise ValueError("invalid file name")
+        if Path(name).suffix.lower() not in IMPORT_SUFFIXES:
+            raise ValueError("only %s files are accepted" % ", ".join(sorted(IMPORT_SUFFIXES)))
+        if not data:
+            raise ValueError("file is empty")
+        if len(data) > max_bytes:
+            raise ValueError("file is larger than %d MB" % (max_bytes // (1024 * 1024)))
+        if not self.import_dirs:
+            raise ValueError("no import dir configured (knowledge.import_dirs)")
+        base = self.import_dirs[0]
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / name
+        target.write_bytes(data)
+        self.import_dirs_now()
+        doc = self.get_by_source(str(target))
+        if doc is None:
+            raise ValueError("file was saved but could not be indexed")
+        return doc
+
     def count(self) -> int:
         return int(self.conn.execute("SELECT count(*) FROM docs").fetchone()[0])
 

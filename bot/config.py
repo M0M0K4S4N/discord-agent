@@ -135,6 +135,7 @@ class KnowledgeCfg:
     db: str = "state/knowledge.db"       # relative to config root; SQLite + FTS5 (trigram)
     import_dirs: list[str] = field(default_factory=lambda: ["knowledge"])
     max_doc_chars: int = 200_000         # per-doc size cap on ingest
+    max_upload_mb: int = 8               # upload cap for the webui knowledge tab
     search_limit: int = 5                # default results returned by kb_search
 
 

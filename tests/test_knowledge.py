@@ -251,3 +251,96 @@ def test_webui_kb_endpoints_disabled(tmp_path, monkeypatch):
             await runner.cleanup()
 
     asyncio.run(flow())
+
+
+# ---------- uploads ----------
+
+def test_save_upload_writes_and_indexes(tmp_path):
+    inbox = tmp_path / "inbox"
+    store = KnowledgeStore(tmp_path / "kb.db", import_dirs=[inbox])
+
+    doc = store.save_upload("runbook.md", "# Deploy runbook\nstep 1: pull image".encode(), 1_000_000)
+    assert doc["source"] == str(inbox / "runbook.md")
+    assert doc["title"] == "Deploy runbook"          # first heading wins
+    assert (inbox / "runbook.md").exists()
+    assert store.search("runbook")
+
+    again = store.save_upload("runbook.md", "# Deploy runbook\nstep 2: restart".encode(), 1_000_000)
+    assert again["id"] == doc["id"] and store.count() == 1   # same path upserts
+    assert "step 2" in store.get(doc["id"])["content"]
+
+
+def test_save_upload_strips_paths_and_rejects_bad_files(tmp_path):
+    inbox = tmp_path / "inbox"
+    store = KnowledgeStore(tmp_path / "kb.db", import_dirs=[inbox])
+
+    doc = store.save_upload("../../evil.md", b"# safe", 1_000_000)
+    assert doc["source"] == str(inbox / "evil.md")
+    assert not (tmp_path / "evil.md").exists()
+
+    for name, data, cap in [("x.pdf", b"pdf", 1_000_000),
+                            ("x.md", b"", 1_000_000),
+                            ("big.md", b"x" * 2048, 1024),
+                            (".hidden.md", b"x", 1_000_000)]:
+        with pytest.raises(ValueError):
+            store.save_upload(name, data, cap)
+
+
+def test_save_upload_without_import_dir(tmp_path):
+    store = KnowledgeStore(tmp_path / "kb.db")
+    with pytest.raises(ValueError, match="import dir"):
+        store.save_upload("a.md", b"# a", 1000)
+
+
+def test_webui_kb_upload_and_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+    inbox = tmp_path / "knowledge"
+    store = KnowledgeStore(tmp_path / "kb.db", import_dirs=[inbox])
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("discord:\n  token_env: DISCORD_BOT_TOKEN\n", encoding="utf-8")
+    gw = SimpleNamespace(
+        cfg=SimpleNamespace(
+            webui=SimpleNamespace(enabled=True, host="127.0.0.1", port=0, token=""),
+            llm=SimpleNamespace(model="auto", base_url="http://x/v1"),
+            mcp_servers={}, knowledge=KnowledgeCfg(max_upload_mb=1),
+        ),
+        cfg_path=str(cfg_path),
+        registry=SimpleNamespace(tools=[], ctx=SimpleNamespace(knowledge=store)),
+        agent=SimpleNamespace(stats=None),
+    )
+
+    async def flow():
+        ui = WebUI(gw)
+        runner = web.AppRunner(ui._make_app())
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            async with aiohttp.ClientSession() as s:
+                fd = aiohttp.FormData()
+                fd.add_field("file", "# Uploaded notes\nremember the milk".encode(),
+                             filename="notes.md", content_type="text/markdown")
+                async with s.post(f"{base}/api/kb/upload", data=fd) as r:
+                    j = await r.json()
+                    assert r.status == 200
+                    assert j["count"] == 1 and len(j["saved"]) == 1
+                    assert j["saved"][0]["source"] == str(inbox / "notes.md")
+                    assert j["errors"] == []
+
+                async with s.get(f"{base}/api/kb/list") as r:
+                    j = await r.json()
+                    assert [d["title"] for d in j["docs"]] == ["Uploaded notes"]
+
+                fd = aiohttp.FormData()
+                fd.add_field("file", b"nope", filename="bad.pdf", content_type="application/pdf")
+                async with s.post(f"{base}/api/kb/upload", data=fd) as r:
+                    j = await r.json()
+                    assert j["saved"] == [] and len(j["errors"]) == 1
+                    assert "bad.pdf" in j["errors"][0]
+
+                async with s.post(f"{base}/api/kb/upload", json={"x": 1}) as r:
+                    assert r.status == 400
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(flow())
