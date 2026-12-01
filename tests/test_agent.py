@@ -75,15 +75,18 @@ def test_history_trim(tmp_path):
     assert msgs[-1]["content"] == "r5"
 
 
-def test_tool_iteration_cap(tmp_path):
+def test_tool_iteration_cap_wraps_up(tmp_path):
+    """Cap hit -> one final no-tools call answers from what was gathered."""
     registry, skills, _ = make_setup(tmp_path)
     acfg = AgentCfg(max_tool_iterations=2)
     llm = FakeLLM([LLMResult(content="", tool_calls=[ToolCall(id=f"t{i}", name="read_skill",
                                                               arguments={"name": "notes"})])
-                   for i in range(10)])
+                   for i in range(2)] + [LLMResult(content="WRAPPED-UP")])
     agent = Agent(acfg, llm, skills, registry)
     reply = asyncio.run(agent.run("s", "loop forever"))
-    assert "too many tool iterations" in reply
+    assert reply == "WRAPPED-UP"
+    assert llm.seen[-1][1] is None  # wrap-up call had tools disabled
+    assert agent.sessions["s"][-1]["content"] == "WRAPPED-UP"
 
 
 def test_gateway_reload_updates_agent_cfg(tmp_path, monkeypatch):
