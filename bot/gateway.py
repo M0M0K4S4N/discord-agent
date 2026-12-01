@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from typing import Any
 
 import discord
 from discord import app_commands
@@ -101,6 +102,7 @@ class AgentBot(discord.Client):
         self.mcp = mcp
         self.tree = app_commands.CommandTree(self)
         self.webui: WebUI | None = None
+        self.dashboard: Any | None = None  # set by main.py when dashboard.enabled
         self.catchup = CatchupRunner(self)
         self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
@@ -305,6 +307,10 @@ class AgentBot(discord.Client):
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
         self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
         self.skills.dirs = cfg.skills_dirs
+        if self.dashboard is not None:  # widget caps / refresh interval ride the cfg swap
+            self.dashboard.cfg = cfg.dashboard
+            self.dashboard.store.max_widgets = cfg.dashboard.max_widgets
+            self.dashboard.store.notify_keep = cfg.dashboard.notify_keep
         n_skills = self.skills.reload()
         ident = self.agent.identity
         if ident is not None:

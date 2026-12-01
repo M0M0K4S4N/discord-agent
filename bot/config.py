@@ -164,6 +164,17 @@ class KnowledgeCfg:
 
 
 @dataclass
+class DashboardCfg:
+    enabled: bool = True                 # /dash page + dash_* tools
+    db: str = "state/dashboard.db"       # relative to config root; SQLite
+    max_widgets: int = 40                # cap on stored widgets
+    notify_keep: int = 100               # notifications kept for the bell list
+    live_refresh_s: int = 15             # fallback poll interval (WebSocket is primary)
+    agent_edit: bool = True              # expose dash_* tools to the model
+    max_payload_chars: int = 16000       # per-widget JSON cap
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -188,6 +199,8 @@ class Config:
     plugins: PluginsCfg = field(default_factory=PluginsCfg)
     knowledge: KnowledgeCfg = field(default_factory=KnowledgeCfg)
     knowledge_db: Path = Path("state/knowledge.db")
+    dashboard: DashboardCfg = field(default_factory=DashboardCfg)
+    dashboard_db: Path = Path("state/dashboard.db")
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -237,6 +250,7 @@ def load_config(path: str | Path) -> Config:
     rem = RemindersCfg(**_pick(RemindersCfg, _section(data, "reminders")))
     plug = PluginsCfg(**_pick(PluginsCfg, _section(data, "plugins")))
     know = KnowledgeCfg(**_pick(KnowledgeCfg, _section(data, "knowledge")))
+    dash = DashboardCfg(**_pick(DashboardCfg, _section(data, "dashboard")))
     discord = DiscordCfg(**_pick(DiscordCfg, d_data))
     discord.admin_commands = resolve_admin_commands(discord.admin_commands)
 
@@ -267,4 +281,6 @@ def load_config(path: str | Path) -> Config:
         plugins=plug,
         knowledge=know,
         knowledge_db=root / know.db,
+        dashboard=dash,
+        dashboard_db=root / dash.db,
     )
