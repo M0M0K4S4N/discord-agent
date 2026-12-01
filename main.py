@@ -12,6 +12,7 @@ from bot.config import load_config
 from bot.gateway import AgentBot
 from bot.history import History
 from bot.identity import IdentityStore
+from bot.knowledge import KnowledgeStore
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
 from bot.plugins import PluginManager
@@ -54,6 +55,18 @@ def main() -> None:
         reminders = Reminders(rem_path, cfg.reminders)
     registry = ToolRegistry(ToolContext(cfg=cfg, workspace=cfg.workspace, skills=skills,
                                         mcp=mcp, reminders=reminders))
+    knowledge: KnowledgeStore | None = None
+    n_docs = 0
+    if cfg.knowledge.enabled:
+        kb_dirs = [cfg.config_root / str(d) for d in cfg.knowledge.import_dirs]
+        for d in kb_dirs:
+            d.mkdir(parents=True, exist_ok=True)
+        knowledge = KnowledgeStore(cfg.knowledge_db, cfg.knowledge.max_doc_chars, kb_dirs)
+        registry.ctx.knowledge = knowledge
+        added, updated, _ = knowledge.import_dirs_now()
+        if added or updated:
+            log.info("knowledge: %d new, %d updated docs from import dirs", added, updated)
+        n_docs = knowledge.count()
     plugins: PluginManager | None = None
     n_plugins = 0
     if cfg.plugins.enabled:
@@ -80,8 +93,8 @@ def main() -> None:
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
     log.info(
-        "starting: %d skills, %d mcp servers, %d plugins, model=%s @ %s",
-        n_skills, len(cfg.mcp_servers), n_plugins, cfg.llm.model, cfg.llm.base_url,
+        "starting: %d skills, %d mcp servers, %d plugins, %d knowledge docs, model=%s @ %s",
+        n_skills, len(cfg.mcp_servers), n_plugins, n_docs, cfg.llm.model, cfg.llm.base_url,
     )
     bot.run(cfg.bot_token, log_handler=None)
 

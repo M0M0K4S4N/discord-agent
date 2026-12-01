@@ -62,6 +62,11 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("reminders", "max_pending", "int", "Max pending reminders"),
     ("plugins", "enabled", "bool", "Plugins (restart to apply)"),
     ("plugins", "auto_approve", "bool", "Auto-approve agent-created plugins"),
+    ("knowledge", "enabled", "bool", "Knowledge base (restart to apply)"),
+    ("knowledge", "db", "str", "SQLite file (restart to apply)"),
+    ("knowledge", "search_limit", "int", "Default results per kb_search"),
+    ("knowledge", "max_doc_chars", "int", "Max chars stored per doc"),
+    ("knowledge", "max_upload_mb", "int", "Upload size cap (MB)"),
     ("webui", "enabled", "bool", "Web UI (restart to apply)"),
     ("webui", "host", "str", "Web UI host (restart to apply)"),
     ("webui", "port", "int", "Web UI port (restart to apply)"),
@@ -161,6 +166,26 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   .brand { padding:0 10px 0 0; } aside .foot { display:none; }
   main { padding:16px; } .cards { grid-template-columns:1fr; }
 }
+.kb-bar { display:flex; gap:10px; }
+.kb-bar input { width:100%; max-width:none; }
+.kb-res { margin-top:12px; }
+.kb-hit { padding:10px 12px; border-radius:10px; background:var(--panel2); margin-top:8px; cursor:pointer; }
+.kb-hit:hover { box-shadow:inset 0 0 0 1px rgba(109,141,255,.45); }
+.kb-hit b { display:block; }
+.kb-hit small { color:var(--muted); font-size:11px; word-break:break-all; }
+.kb-hit div { color:var(--muted); font-size:12px; margin-top:4px; }
+.kb-row { display:flex; gap:10px; align-items:flex-start; }
+.kb-row .kb-hit { flex:1; }
+.kb-x { flex:0 0 auto; align-self:center; padding:6px 12px; border-radius:8px; background:transparent;
+  box-shadow:inset 0 0 0 1px var(--border); color:var(--muted); font:inherit; font-size:12px; cursor:pointer; }
+.kb-x:hover { color:#ff8f8f; box-shadow:inset 0 0 0 1px rgba(255,143,143,.55); }
+.kb-drop { border:1px dashed var(--border); border-radius:12px; padding:20px; text-align:center;
+  color:var(--muted); cursor:pointer; transition:box-shadow .15s, color .15s; }
+.kb-drop:hover, .kb-drop.over { color:var(--text); box-shadow:inset 0 0 0 1px rgba(109,141,255,.55); }
+.kb-drop b { color:var(--text); }
+.kb-body { white-space:pre-wrap; word-break:break-word; background:var(--panel2); color:var(--text);
+  border:1px solid var(--border); border-radius:10px; padding:14px; margin:0; font-size:12.5px;
+  max-height:60vh; overflow:auto; }
 </style>
 </head>
 <body>
@@ -172,6 +197,7 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   <a data-tab="form" class="active">&#128736;&#65039; Config</a>
   <a data-tab="raw">&#128196; Raw YAML</a>
   <a data-tab="info">&#128202; Status</a>
+  <a data-tab="kb">&#128218; Knowledge</a>
   <div class="foot">config file<br><code id="cfgpath">?</code></div>
 </aside>
 <main>
@@ -204,6 +230,39 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   <section data-tab="info">
     <div id="info"><div class="stat"><small>loading&hellip;</small></div></div>
   </section>
+
+  <section data-tab="kb">
+    <div class="card">
+      <div class="card-head"><span class="ico">&#128228;</span><div>
+        <h3>Upload</h3><p>Drop <code>.md</code> or <code>.txt</code> files &mdash; each one is saved into <code>knowledge/</code> and indexed immediately</p></div></div>
+      <input type="file" id="kbfile" accept=".md,.txt,text/markdown,text/plain" multiple hidden>
+      <div class="kb-drop" id="kbdrop">
+        <b>Click to choose files</b><br><small id="kbpick">or drag them here</small>
+      </div>
+      <div class="kb-bar" style="margin-top:10px;">
+        <button class="btn" id="kbup">Upload</button>
+        <button class="btn ghost" id="kbclear">Clear</button>
+      </div>
+      <div id="kbupres" class="kb-res"></div>
+    </div>
+    <div class="card" style="margin-top:14px;">
+      <div class="card-head"><span class="ico">&#128269;</span><div>
+        <h3>Browse</h3><p>Recent docs by default, or full-text search &mdash; trigram index, so Thai and English both work</p></div></div>
+      <div class="kb-bar">
+        <input type="text" id="kbq" placeholder="words to look for">
+        <button class="btn" id="kbgo">Search</button>
+        <button class="btn ghost" id="kblist">Recent</button>
+      </div>
+      <div id="kbres" class="kb-res"></div>
+    </div>
+    <div class="card" id="kbview-card" style="display:none;margin-top:14px;">
+      <div class="card-head"><span class="ico">&#128196;</span><div>
+        <h3 id="kbtitle">doc</h3><p id="kbmeta"></p></div>
+        <span class="spacer"></span>
+        <button class="btn ghost" id="kbdel">Delete</button></div>
+      <pre id="kbbody" class="kb-body"></pre>
+    </div>
+  </section>
 </main>
 <div id="toast"></div>
 <script>
@@ -226,12 +285,14 @@ const SECTIONS = {
   catchup:     {icon:'📬', title:'Catch-up',     desc:'Digest messages sent while offline'},
   reminders:   {icon:'⏰', title:'Reminders',    desc:'Chat-set scheduled nudges'},
   plugins:     {icon:'🧩', title:'Plugins',      desc:'Agent-written in-process extensions'},
+  knowledge:   {icon:'📚', title:'Knowledge',    desc:'Agent-searchable reference docs'},
   webui:       {icon:'\\u{1F310}', title:'Web UI',       desc:'This dashboard (restart to apply)'},
 };
 const TABS = {
   form: ['Config', 'Edit config.yaml below \\u2014 save, then <b>Reload bot</b> to apply (webui settings need a restart).'],
   raw:  ['Raw YAML', 'Edit the whole file \\u2014 validated before writing.'],
   info: ['Status', 'Live counters from the running bot.'],
+  kb:   ['Knowledge', 'Upload, search and delete the docs the agent reads from &mdash; files land in <code>knowledge/</code> and are indexed immediately.'],
 };
 
 let toastTimer;
@@ -307,6 +368,7 @@ document.querySelectorAll('aside a').forEach(a => a.addEventListener('click', ()
   $('#tabtitle').textContent = title;
   $('#tabdesc').innerHTML = desc;
   if (a.dataset.tab === 'info') loadInfo();
+  if (a.dataset.tab === 'kb') kbList();
 }));
 
 $('#save-form').addEventListener('click', async () => {
@@ -344,7 +406,7 @@ async function loadStatus() {
   $('#chip-model').textContent = j.model || '?';
   $('#chip-uptime').textContent = j.uptime || '\\u2014';
   $('#chip-tools').textContent = (j.tools !== undefined ? j.tools : '?') + ' tools';
-  const order = ['uptime', 'model', 'llm', 'tools', 'mcp servers', 'webui',
+  const order = ['uptime', 'model', 'llm', 'tools', 'mcp servers', 'knowledge docs', 'webui',
                  'messages', 'replies', 'llm calls', 'compactions', 'compaction',
                  'tokens in', 'tokens out', 'history messages'];
   const keys = Object.keys(j).sort((a, b) => {
@@ -355,6 +417,127 @@ async function loadStatus() {
     `<div class="stat"><small>${esc(k)}</small><b>${esc(String(j[k]))}</b></div>`).join('');
 }
 const loadInfo = loadStatus;
+
+let KBOPEN = null;
+async function apiRaw(path, opts = {}) {
+  opts.headers = Object.assign({'X-Auth': TOKEN}, opts.headers || {});
+  const r = await fetch(path, opts);
+  if (r.status === 401) {
+    TOKEN = prompt('Web UI token (webui.token in config.yaml):') || '';
+    localStorage.setItem('webui_token', TOKEN);
+    opts.headers['X-Auth'] = TOKEN;
+    return apiRaw(path, opts);
+  }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+function kbRow(d, extra) {
+  const bits = [`#${d.id}`, d.source ? esc(d.source) : 'manual'];
+  if (d.updated_at) bits.push('updated ' + d.updated_at);
+  return `<div class="kb-row"><div class="kb-hit" data-id="${d.id}"><b>${esc(d.title)}</b>` +
+    `<small>${bits.join(' &mdash; ')}</small><div>${esc(extra || '')}</div></div>` +
+    `<button class="kb-x" data-del="${d.id}">Delete</button></div>`;
+}
+function kbRender(el, docs, empty) {
+  el.innerHTML = docs.length ? docs.map(d => kbRow(d, d.snippet || '')).join('')
+    : `<div class="kb-hit"><small>${empty}</small></div>`;
+}
+async function kbList() {
+  try {
+    const j = await api('/api/kb/list?limit=50');
+    kbRender($('#kbres'), j.docs, 'knowledge base is empty &mdash; upload a file above');
+  } catch (e) { toast('list failed: ' + e.message, false); }
+}
+async function kbSearch() {
+  const q = $('#kbq').value.trim();
+  if (!q) return kbList();
+  try {
+    const j = await api('/api/kb/search?q=' + encodeURIComponent(q));
+    kbRender($('#kbres'), j.results, 'no matches');
+  } catch (e) { toast('search failed: ' + e.message, false); }
+}
+async function kbOpen(id) {
+  try {
+    const d = await api('/api/kb/doc?id=' + encodeURIComponent(id));
+    KBOPEN = d.id;
+    $('#kbtitle').textContent = d.title;
+    const bits = [`#${d.id}`, `${d.content.length} chars`, `updated ${d.updated_at}`];
+    if (d.source) bits.push(d.source);
+    if (d.tags) bits.push('tags: ' + d.tags);
+    $('#kbmeta').textContent = bits.join(' — ');
+    $('#kbbody').textContent = d.content;
+    $('#kbview-card').style.display = 'block';
+    $('#kbview-card').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  } catch (e) { toast('open failed: ' + e.message, false); }
+}
+function kbRefresh() {
+  if ($('#kbq').value.trim()) kbSearch(); else kbList();
+  loadStatus().catch(() => {});
+}
+async function kbDelete(id) {
+  if (!confirm('Delete doc #' + id + '?')) return;
+  try {
+    const j = await api('/api/kb/delete', {method: 'POST', body: JSON.stringify({id: Number(id)})});
+    toast(j.deleted ? 'deleted doc #' + id : 'not found', !!j.deleted);
+    if (KBOPEN === Number(id)) { KBOPEN = null; $('#kbview-card').style.display = 'none'; }
+    kbRefresh();
+  } catch (e) { toast('delete failed: ' + e.message, false); }
+}
+function kbPickLabel() {
+  const files = [...$('#kbfile').files];
+  $('#kbpick').textContent = files.length ? files.map(f => f.name).join(', ') : 'or drag them here';
+}
+async function kbUpload() {
+  const files = [...$('#kbfile').files];
+  if (!files.length) { toast('pick at least one .md or .txt file', false); return; }
+  const fd = new FormData();
+  files.forEach(f => fd.append('file', f, f.name));
+  $('#kbup').disabled = true;
+  try {
+    const j = await apiRaw('/api/kb/upload', {method: 'POST', body: fd});
+    const ok = j.saved.map(d => `#${d.id} &mdash; ${esc(d.title)}`).join('<br>');
+    const bad = j.errors.map(esc).join('<br>');
+    $('#kbupres').innerHTML =
+      (j.saved.length ? `<div class="kb-hit"><b>${j.saved.length} file(s) indexed</b><div>${ok}</div></div>` : '') +
+      (j.errors.length ? `<div class="kb-hit"><b>${j.errors.length} rejected</b><div>${bad}</div></div>` : '');
+    toast(j.saved.length ? `uploaded ${j.saved.length} file(s)` : 'nothing uploaded', !!j.saved.length);
+    $('#kbfile').value = '';
+    kbPickLabel();
+    if (j.saved.length) { kbList(); loadStatus().catch(() => {}); kbOpen(j.saved[0].id); }
+  } catch (e) { toast('upload failed: ' + e.message, false); }
+  finally { $('#kbup').disabled = false; }
+}
+$('#kbgo').addEventListener('click', kbSearch);
+$('#kblist').addEventListener('click', () => { $('#kbq').value = ''; kbList(); });
+$('#kbq').addEventListener('keydown', e => { if (e.key === 'Enter') kbSearch(); });
+$('#kbres').addEventListener('click', e => {
+  const x = e.target.closest('.kb-x');
+  if (x) { kbDelete(x.dataset.del); return; }
+  const hit = e.target.closest('.kb-hit');
+  if (hit && hit.dataset.id) kbOpen(hit.dataset.id);
+});
+$('#kbdel').addEventListener('click', () => { if (KBOPEN !== null) kbDelete(KBOPEN); });
+$('#kbdrop').addEventListener('click', () => $('#kbfile').click());
+$('#kbfile').addEventListener('change', kbPickLabel);
+['dragenter', 'dragover'].forEach(ev => $('#kbdrop').addEventListener(ev, e => {
+  e.preventDefault(); $('#kbdrop').classList.add('over');
+}));
+['dragleave', 'drop'].forEach(ev => $('#kbdrop').addEventListener(ev, e => {
+  e.preventDefault(); $('#kbdrop').classList.remove('over');
+}));
+$('#kbdrop').addEventListener('drop', e => {
+  const files = [...(e.dataTransfer.files || [])];
+  if (!files.length) return;
+  const dt = new DataTransfer();
+  files.forEach(f => dt.items.add(f));
+  $('#kbfile').files = dt.files;
+  kbPickLabel();
+});
+$('#kbup').addEventListener('click', kbUpload);
+$('#kbclear').addEventListener('click', () => {
+  $('#kbfile').value = ''; $('#kbupres').innerHTML = ''; kbPickLabel();
+});
 
 loadConfig().catch(e => toast('load failed: ' + e.message, false));
 loadStatus().catch(() => {});
@@ -443,14 +626,85 @@ class WebUI:
                 return web.json_response({"error": "unauthorized"}, status=401)
             return await handler(request)
 
-        app = web.Application(middlewares=[auth])
+        app = web.Application(middlewares=[auth], client_max_size=self._upload_cap() * 2)
         app.router.add_get("/", self._page)
         app.router.add_get("/api/config", self._get_config)
         app.router.add_post("/api/config", self._save_raw)
         app.router.add_post("/api/config/form", self._save_form)
         app.router.add_post("/api/reload", self._reload)
         app.router.add_get("/api/status", self._status)
+        app.router.add_get("/api/kb/search", self._kb_search)
+        app.router.add_get("/api/kb/list", self._kb_list)
+        app.router.add_post("/api/kb/upload", self._kb_upload)
+        app.router.add_get("/api/kb/doc", self._kb_doc)
+        app.router.add_post("/api/kb/delete", self._kb_delete)
         return app
+
+    def _upload_cap(self) -> int:
+        know = getattr(self.gateway.cfg, "knowledge", None)
+        mb = int(getattr(know, "max_upload_mb", 8) or 8)
+        return max(1, mb) * 1024 * 1024
+
+    async def _kb_list(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        try:
+            limit = int(request.query.get("limit") or 50)
+        except ValueError:
+            limit = 50
+        return web.json_response(
+            {"docs": kb.list(limit=limit), "count": kb.count()})
+
+    async def _kb_upload(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        if not request.content_type.startswith("multipart/"):
+            return web.json_response({"error": "expected multipart/form-data"}, status=400)
+        cap = self._upload_cap()
+        saved: list[dict] = []
+        errors: list[str] = []
+        reader = await request.multipart()
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name != "file" or not part.filename:
+                await part.release()
+                continue
+            data = await part.read(decode=False)
+            try:
+                saved.append(kb.save_upload(part.filename, data, cap))
+            except ValueError as e:
+                errors.append("%s: %s" % (part.filename, e))
+        if saved:
+            log.info("webui: knowledge upload %d file(s), %d rejected", len(saved), len(errors))
+        return web.json_response({"saved": saved, "errors": errors, "count": kb.count()})
+
+    def _kb(self):
+        return self.gateway.registry.ctx.knowledge
+
+    async def _kb_search(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        limit = int(request.query.get("limit") or self.gateway.cfg.knowledge.search_limit)
+        return web.json_response({"results": kb.search(request.query.get("q", ""), limit=limit)})
+
+    async def _kb_doc(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        doc = kb.get(request.query.get("id", "")) if kb is not None else None
+        if doc is None:
+            return web.json_response({"error": "no such doc"}, status=404)
+        return web.json_response(doc)
+
+    async def _kb_delete(self, request: web.Request) -> web.Response:
+        kb = self._kb()
+        if kb is None:
+            return web.json_response({"error": "knowledge base is disabled"}, status=404)
+        body = await request.json()
+        return web.json_response({"deleted": kb.delete(body.get("id", "")), "count": kb.count()})
 
     async def _page(self, request: web.Request) -> web.Response:
         html = PAGE.replace("__FORM_FIELDS__", str([list(f) for f in FORM_FIELDS]))
@@ -499,6 +753,9 @@ class WebUI:
             "mcp servers": len(cfg.mcp_servers),
             "webui": f"http://{cfg.webui.host}:{cfg.webui.port}",
         }
+        kb = getattr(getattr(g.registry, "ctx", None), "knowledge", None)
+        if kb is not None:
+            info["knowledge docs"] = kb.count()
         stats = getattr(g.agent, "stats", None)
         if stats is not None:
             info["uptime"] = stats.uptime()

@@ -130,6 +130,16 @@ class PluginsCfg:
 
 
 @dataclass
+class KnowledgeCfg:
+    enabled: bool = True
+    db: str = "state/knowledge.db"       # relative to config root; SQLite + FTS5 (trigram)
+    import_dirs: list[str] = field(default_factory=lambda: ["knowledge"])
+    max_doc_chars: int = 200_000         # per-doc size cap on ingest
+    max_upload_mb: int = 8               # upload cap for the webui knowledge tab
+    search_limit: int = 5                # default results returned by kb_search
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -152,6 +162,8 @@ class Config:
     catchup: CatchupCfg = field(default_factory=CatchupCfg)
     reminders: RemindersCfg = field(default_factory=RemindersCfg)
     plugins: PluginsCfg = field(default_factory=PluginsCfg)
+    knowledge: KnowledgeCfg = field(default_factory=KnowledgeCfg)
+    knowledge_db: Path = Path("state/knowledge.db")
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -200,6 +212,7 @@ def load_config(path: str | Path) -> Config:
     catch = CatchupCfg(**_pick(CatchupCfg, _section(data, "catchup")))
     rem = RemindersCfg(**_pick(RemindersCfg, _section(data, "reminders")))
     plug = PluginsCfg(**_pick(PluginsCfg, _section(data, "plugins")))
+    know = KnowledgeCfg(**_pick(KnowledgeCfg, _section(data, "knowledge")))
 
     return Config(
         bot_token=token,
@@ -226,4 +239,6 @@ def load_config(path: str | Path) -> Config:
         catchup=catch,
         reminders=rem,
         plugins=plug,
+        knowledge=know,
+        knowledge_db=root / know.db,
     )

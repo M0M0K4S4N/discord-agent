@@ -14,6 +14,7 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Config
+from .knowledge import KnowledgeStore
 from .mcp_bridge import MCPManager
 from .reminders import Reminders
 from .skills import SkillRegistry
@@ -32,6 +33,7 @@ class ToolContext:
     mcp: MCPManager
     reminders: Reminders | None = None  # None = reminders disabled
     plugins: PluginManager | None = None  # None = plugins disabled; manager drives add/remove
+    knowledge: KnowledgeStore | None = None  # None = knowledge base disabled
 
 
 @dataclass(frozen=True)
@@ -248,6 +250,62 @@ async def _remind_cancel(ctx: ToolContext, id: str) -> str:
             else f"no pending reminder #{id} (use remind_list)")
 
 
+# ---------- knowledge ----------
+
+async def _kb_add(ctx: ToolContext, title: str, content: str, tags: str = "",
+                  source: str = "") -> str:
+    if ctx.knowledge is None:
+        return "ERROR: knowledge base is disabled (knowledge.enabled)"
+    doc_id = ctx.knowledge.add(str(title), str(content), source=str(source or ""), tags=str(tags or ""))
+    return f"stored as doc {doc_id} ({ctx.knowledge.count()} docs total)"
+
+
+async def _kb_search(ctx: ToolContext, query: str, limit: int | None = None) -> str:
+    if ctx.knowledge is None:
+        return "ERROR: knowledge base is disabled (knowledge.enabled)"
+    n = int(limit or ctx.cfg.knowledge.search_limit)
+    rows = ctx.knowledge.search(str(query), limit=n)
+    if not rows:
+        return f"no docs match '{query}' (try different words; kb_list shows recent docs)"
+    out = []
+    for r in rows:
+        src = f" — {r['source']}" if r["source"] else ""
+        out.append(f"[{r['id']}] {r['title']}{src}\n    {r['snippet']}")
+    return "\n".join(out) + "\nUse kb_get(id) for the full text."
+
+
+async def _kb_get(ctx: ToolContext, id: str) -> str:
+    if ctx.knowledge is None:
+        return "ERROR: knowledge base is disabled (knowledge.enabled)"
+    doc = ctx.knowledge.get(id)
+    if doc is None:
+        return f"no doc with id {id} (use kb_search or kb_list)"
+    head = f"#{doc['id']} {doc['title']}"
+    if doc["source"]:
+        head += f" (source: {doc['source']})"
+    if doc["tags"]:
+        head += f" [tags: {doc['tags']}]"
+    return f"{head}\n\n{doc['content']}"
+
+
+async def _kb_list(ctx: ToolContext, limit: int = 20) -> str:
+    if ctx.knowledge is None:
+        return "ERROR: knowledge base is disabled (knowledge.enabled)"
+    rows = ctx.knowledge.list(limit=int(limit))
+    if not rows:
+        return "(knowledge base is empty)"
+    return "\n".join(
+        f"[{r['id']}] {r['title']} — {r['chars']} chars, updated {r['updated_at'][:10]}"
+        + (f", tags: {r['tags']}" if r["tags"] else "")
+        for r in rows)
+
+
+async def _kb_delete(ctx: ToolContext, id: str) -> str:
+    if ctx.knowledge is None:
+        return "ERROR: knowledge base is disabled (knowledge.enabled)"
+    return f"deleted doc {id}" if ctx.knowledge.delete(id) else f"no doc with id {id}"
+
+
 # ---------- plugins ----------
 
 async def _plugin_create(ctx: ToolContext, name: str, files: dict) -> str:
@@ -378,6 +436,49 @@ class ToolRegistry:
                  "properties": {"id": {"type": "string", "description": "reminder id"}},
                  "required": ["id"], "additionalProperties": False},
                 _remind_cancel))
+        if self.ctx.cfg.knowledge.enabled and self.ctx.knowledge is not None:
+            self._add(Tool(
+                "kb_search",
+                "Search the knowledge base (shared reference docs). Use it before "
+                "answering factual questions about the server, project, or notes.",
+                {"type": "object",
+                 "properties": {"query": {"type": "string", "description": "words to look for"},
+                                "limit": {"type": "integer",
+                                          "description": "max results (default from config)"}},
+                 "required": ["query"], "additionalProperties": False},
+                _kb_search))
+            self._add(Tool(
+                "kb_get", "Read one knowledge doc in full by id",
+                {"type": "object",
+                 "properties": {"id": {"type": "string", "description": "doc id"}},
+                 "required": ["id"], "additionalProperties": False},
+                _kb_get))
+            self._add(Tool(
+                "kb_add",
+                "Store a new knowledge doc (or update one with the same source). "
+                "Use it when the user shares reference info worth keeping.",
+                {"type": "object",
+                 "properties": {"title": {"type": "string", "description": "short title"},
+                                "content": {"type": "string",
+                                            "description": "full text (markdown ok)"},
+                                "tags": {"type": "string",
+                                         "description": "space-separated tags"},
+                                "source": {"type": "string",
+                                           "description": "stable key (url or path); same key = update"}},
+                 "required": ["title", "content"], "additionalProperties": False},
+                _kb_add))
+            self._add(Tool(
+                "kb_list", "List recent knowledge docs (id, title, size)",
+                {"type": "object",
+                 "properties": {"limit": {"type": "integer", "default": 20}},
+                 "additionalProperties": False},
+                _kb_list))
+            self._add(Tool(
+                "kb_delete", "Delete a knowledge doc by id (admin only)",
+                {"type": "object",
+                 "properties": {"id": {"type": "string", "description": "doc id"}},
+                 "required": ["id"], "additionalProperties": False},
+                _kb_delete, admin_only=True))
         if self.ctx.cfg.plugins.enabled and self.ctx.plugins is not None:
             self._add(Tool(
                 "plugin_create",

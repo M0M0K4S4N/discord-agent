@@ -75,6 +75,14 @@ plugins:
   #   my_plugin:
   #     city: Bangkok
 
+knowledge:                 # agent-searchable reference docs (SQLite + FTS5 trigram)
+  enabled: true
+  db: state/knowledge.db   # relative to this config file; stores docs + the search index
+  import_dirs: ["knowledge"]   # drop *.md / *.txt here; imported on boot and on /reload
+  max_doc_chars: 200000    # per-doc ingest cap
+  max_upload_mb: 8         # cap for webui uploads (per file)
+  search_limit: 5          # default results returned by kb_search
+
 webui:
   enabled: false          # local web UI for editing config (form + raw)
   host: 127.0.0.1         # keep loopback unless you also set a token

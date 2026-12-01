@@ -235,6 +235,43 @@ plugins:
       city: Bangkok
 ```
 
+## Knowledge base
+
+A shared reference library stored in `state/knowledge.db` (SQLite + **FTS5 with the trigram
+tokenizer**, so Thai text without spaces and English both match by substring — no extra
+dependency, no tokenizer to install). The agent searches it before answering questions about
+this server, projects or procedures, and can add docs itself when someone shares reference
+material.
+
+```yaml
+knowledge:
+  enabled: true
+  db: state/knowledge.db
+  import_dirs: ["knowledge"]   # drop *.md / *.txt here; imported on boot and /reload
+  max_doc_chars: 200000
+  max_upload_mb: 8             # per-file cap for dashboard uploads
+  search_limit: 5
+```
+
+Tools: `kb_search(query, limit?)`, `kb_get(id)`, `kb_add(title, content, tags?, source?)`,
+`kb_list(limit?)`, `kb_delete(id)` (admin-only). Passing the same `source` to `kb_add`
+updates that doc instead of creating a duplicate — handy after a correction.
+
+Files under `knowledge/` are upserted by path on boot and on `/reload`: unchanged files are
+skipped, edited files are re-indexed, and the file's first `# heading` becomes the title.
+
+The dashboard's **Knowledge** tab manages the library end to end: drop `*.md` / `*.txt`
+files (or pick them) and press **Upload** — each file is written into `knowledge/` and
+indexed immediately; the same name overwrites, so re-uploading a fixed doc updates it in
+place. Below it, **Browse** lists the newest docs or searches the index, and every row has
+a **Delete** button (the open doc has one too) — deleting a doc that came from `knowledge/`
+removes the file as well, so it does not reappear on the next reload. Endpoints behind the
+buttons:
+`GET /api/kb/list`, `POST /api/kb/upload` (multipart field `file`), `GET /api/kb/doc`,
+`POST /api/kb/delete`; `/api/status` reports the doc count. Uploads are capped per file by
+`knowledge.max_upload_mb` and by `max_doc_chars` on ingest — docs the agent saves at runtime
+live only in the DB, so back up `state/knowledge.db` to keep them.
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
