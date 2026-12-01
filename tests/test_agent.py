@@ -84,3 +84,31 @@ def test_tool_iteration_cap(tmp_path):
     agent = Agent(acfg, llm, skills, registry)
     reply = asyncio.run(agent.run("s", "loop forever"))
     assert "too many tool iterations" in reply
+
+
+def test_gateway_reload_updates_agent_cfg(tmp_path, monkeypatch):
+    """_reload() swaps the new config into the agent — agent limits apply live."""
+    from bot.gateway import AgentBot
+
+    monkeypatch.setenv("DISCORD_BOT_TOKEN", "x")
+    registry, skills, cfg = make_setup(tmp_path)
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+        "discord:\n"
+        "  token_env: DISCORD_BOT_TOKEN\n"
+        "  admin_users: ['999']\n"
+        f"skills: ['{tmp_path / 'skills'}']\n"
+        "agent:\n"
+        "  max_tool_iterations: 3\n",
+        encoding="utf-8")
+    llm = FakeLLM([LLMResult(content="ok")])
+    agent = Agent(cfg.agent, llm, skills, registry)
+    bot = AgentBot(cfg, str(cfg_path), agent, skills, registry, registry.ctx.mcp)
+    assert agent.cfg.max_tool_iterations == 8
+    assert bot._admin_ids == set()
+
+    asyncio.run(bot._reload())
+
+    assert agent.cfg.max_tool_iterations == 3
+    assert bot.cfg.agent is agent.cfg
+    assert bot._admin_ids == {999}

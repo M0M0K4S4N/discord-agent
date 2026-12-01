@@ -276,6 +276,11 @@ class AgentBot(discord.Client):
 
     async def _reload(self) -> str:
         cfg = load_config(self.cfg_path)
+        self.cfg = cfg  # swap in the new config everywhere it is read live
+        self.agent.cfg = cfg.agent  # agent limits (max_tool_iterations etc.) apply without restart
+        self._admin_ids = {int(u) for u in cfg.discord.admin_users}
+        self._user_allow = {int(u) for u in cfg.discord.allow_users}
+        self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
         self.skills.dirs = cfg.skills_dirs
         n_skills = self.skills.reload()
         ident = self.agent.identity
