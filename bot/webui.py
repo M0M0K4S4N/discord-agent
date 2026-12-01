@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 from aiohttp import web
 
-from .config import load_config
+from .config import SLASH_COMMANDS, load_config
 
 log = logging.getLogger("webui")
 
@@ -27,6 +27,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("discord", "message_content_intent", "bool", "Message content intent"),
     ("discord", "max_image_mb", "int", "Max image size (MB)"),
     ("discord", "max_images", "int", "Max images per message"),
+    ("discord", "admin_commands", "list", "Admin-only slash commands"),
     ("llm", "base_url", "str", "LLM base URL"),
     ("llm", "model", "str", "Model"),
     ("llm", "temperature", "float?", "Temperature (empty = null)"),
@@ -143,6 +144,15 @@ input:focus, textarea:focus { outline:none; border-color:var(--accent);
   background:var(--muted); top:2px; left:2px; transition:.15s; }
 .switch input:checked + .knob { background:rgba(109,141,255,.35); border-color:var(--accent); }
 .switch input:checked + .knob::before { left:22px; background:var(--accent); }
+.row.col { flex-direction:column; align-items:flex-start; gap:8px; }
+.chks { display:flex; flex-wrap:wrap; gap:6px; }
+.chk { display:flex; align-items:center; gap:6px; padding:5px 10px; border-radius:999px;
+  border:1px solid var(--border); background:var(--panel2); cursor:pointer;
+  font:12px/1.2 ui-monospace,"SF Mono",Menlo,Consolas,monospace; color:var(--muted); }
+.chk:hover { border-color:var(--accent); }
+.chk input { margin:0; accent-color:var(--accent); cursor:pointer; }
+.chk:has(input:checked) { border-color:var(--accent); color:var(--text);
+  background:rgba(109,141,255,.14); }
 .actions { display:flex; gap:12px; margin-top:16px; align-items:center; flex-wrap:wrap; }
 .actions small { color:var(--muted); }
 textarea#raw { width:100%; max-width:none; min-height:58vh;
@@ -269,6 +279,7 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
 const $ = q => document.querySelector(q);
 let TOKEN = localStorage.getItem('webui_token') || '';
 const SCHEMA = __FORM_FIELDS__;
+const SLASH_COMMANDS = __SLASH_COMMANDS__;
 let VALUES = {};
 
 const SECTIONS = {
@@ -325,6 +336,13 @@ function rowFor(sec, key, kind, val, label) {
   if (kind === 'bool') {
     return `<div class="row">${lbl}<label class="switch"><input type="checkbox" name="${name}" ${val ? 'checked' : ''}><span class="knob"></span></label></div>`;
   }
+  if (kind === 'list') {
+    const cur = (Array.isArray(val) ? val : []).map(String);
+    const boxes = SLASH_COMMANDS.map(c =>
+      `<label class="chk"><input type="checkbox" data-list="${name}" value="${c}"` +
+      `${cur.includes(c) ? ' checked' : ''}><span>/${esc(c)}</span></label>`).join('');
+    return `<div class="row col">${lbl}<div class="chks">${boxes}</div></div>`;
+  }
   const type = kind === 'int' || kind === 'int?' || kind === 'float' || kind === 'float?' ? 'number' : 'text';
   const step = (kind === 'float' || kind === 'float?') ? ' step="any"' : (type === 'number' ? ' step="1"' : '');
   const v = val === null || val === undefined ? '' : (type === 'text' ? esc(String(val)) : val);
@@ -347,6 +365,12 @@ function collectForm() {
   const values = {};
   for (const [sec, key, kind] of SCHEMA) {
     const name = sec + '.' + key;
+    if (kind === 'list') {
+      const picked = Array.from(document.querySelectorAll(`[data-list="${CSS.escape(name)}"]`))
+        .filter(x => x.checked).map(x => x.value);
+      (values[sec] = values[sec] || {})[key] = picked;
+      continue;
+    }
     const el = document.querySelector(`[name="${CSS.escape(name)}"]`);
     if (kind === 'bool') { (values[sec] = values[sec] || {})[key] = el.checked; continue; }
     if ((kind === 'int' || kind === 'float') && el.value.trim() === '') continue; // empty = leave key untouched
@@ -708,6 +732,7 @@ class WebUI:
 
     async def _page(self, request: web.Request) -> web.Response:
         html = PAGE.replace("__FORM_FIELDS__", str([list(f) for f in FORM_FIELDS]))
+        html = html.replace("__SLASH_COMMANDS__", str(list(SLASH_COMMANDS)))
         return web.Response(text=html, content_type="text/html")
 
     async def _get_config(self, request: web.Request) -> web.Response:
