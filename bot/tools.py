@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -17,6 +17,9 @@ from .config import Config
 from .mcp_bridge import MCPManager
 from .reminders import Reminders
 from .skills import SkillRegistry
+
+if TYPE_CHECKING:
+    from .plugins import PluginManager
 
 UA = "Mozilla/5.0 (compatible; discord-agent-bot/0.1)"
 
@@ -28,6 +31,7 @@ class ToolContext:
     skills: SkillRegistry
     mcp: MCPManager
     reminders: Reminders | None = None  # None = reminders disabled
+    plugins: PluginManager | None = None  # None = plugins disabled; manager drives add/remove
 
 
 @dataclass(frozen=True)
@@ -244,6 +248,38 @@ async def _remind_cancel(ctx: ToolContext, id: str) -> str:
             else f"no pending reminder #{id} (use remind_list)")
 
 
+# ---------- plugins ----------
+
+async def _plugin_create(ctx: ToolContext, name: str, files: dict) -> str:
+    if ctx.plugins is None:
+        return "ERROR: plugins are disabled (plugins.enabled)"
+    return ctx.plugins.create(str(name), files or {})
+
+
+async def _plugin_list(ctx: ToolContext) -> str:
+    if ctx.plugins is None:
+        return "ERROR: plugins are disabled (plugins.enabled)"
+    return ctx.plugins.list()
+
+
+async def _plugin_read(ctx: ToolContext, name: str, path: str = ".") -> str:
+    if ctx.plugins is None:
+        return "ERROR: plugins are disabled (plugins.enabled)"
+    return ctx.plugins.read(str(name), str(path))
+
+
+async def _plugin_reload(ctx: ToolContext, name: str = "") -> str:
+    if ctx.plugins is None:
+        return "ERROR: plugins are disabled (plugins.enabled)"
+    return ctx.plugins.reload(str(name)) if name else ctx.plugins.reload_all()
+
+
+async def _plugin_delete(ctx: ToolContext, name: str) -> str:
+    if ctx.plugins is None:
+        return "ERROR: plugins are disabled (plugins.enabled)"
+    return ctx.plugins.delete(str(name))
+
+
 # ---------- registry ----------
 
 _OBJ_SCHEMA = {"type": "object", "properties": {}}
@@ -342,6 +378,52 @@ class ToolRegistry:
                  "properties": {"id": {"type": "string", "description": "reminder id"}},
                  "required": ["id"], "additionalProperties": False},
                 _remind_cancel))
+        if self.ctx.cfg.plugins.enabled and self.ctx.plugins is not None:
+            self._add(Tool(
+                "plugin_create",
+                "Create a new plugin (or overwrite files of an existing one) from "
+                "{relative path: full file content} and hot-load it. main.py must "
+                "define class Plugin subclassing bot.plugin_api.Plugin with a "
+                "tools() list of PluginTool entries. Read the 'plugins' skill and "
+                "the hello template first. The result text reports SyntaxError or "
+                "tracebacks — fix them and call plugin_create again.",
+                {"type": "object",
+                 "properties": {"name": {"type": "string",
+                                         "description": "plugin name, [a-z][a-z0-9_]"},
+                                "files": {"type": "object",
+                                          "additionalProperties": {"type": "string"},
+                                          "description": "relative path -> full content"}},
+                 "required": ["name", "files"], "additionalProperties": False},
+                _plugin_create))
+            self._add(Tool(
+                "plugin_read",
+                "Read plugin files: path '.' lists the plugin dir; otherwise returns "
+                "numbered file content (e.g. main.py)",
+                {"type": "object",
+                 "properties": {"name": {"type": "string", "description": "plugin name"},
+                                "path": {"type": "string", "default": "."}},
+                 "required": ["name"], "additionalProperties": False},
+                _plugin_read))
+            self._add(Tool(
+                "plugin_list",
+                "List all plugins and their state (loaded / pending approval / error)",
+                {"type": "object", "properties": {}, "additionalProperties": False},
+                _plugin_list))
+            self._add(Tool(
+                "plugin_reload",
+                "Hot-reload one plugin by name, or every plugin when name is omitted",
+                {"type": "object",
+                 "properties": {"name": {"type": "string"}},
+                 "additionalProperties": False},
+                _plugin_reload))
+            self._add(Tool(
+                "plugin_delete",
+                "Unload a plugin and permanently delete its directory. Ask the user "
+                "before deleting plugins you did not create.",
+                {"type": "object",
+                 "properties": {"name": {"type": "string", "description": "plugin name"}},
+                 "required": ["name"], "additionalProperties": False},
+                _plugin_delete))
         for schema, route in self.ctx.mcp.tool_defs():
             name = schema["function"]["name"]
             server, tool_name = route
@@ -356,6 +438,15 @@ class ToolRegistry:
         if any(t.name == tool.name for t in self.tools):
             return
         self.tools.append(tool)
+
+    def add_plugin_tools(self, tools: list[Tool]) -> None:
+        """Register tools contributed by a plugin (name collisions refused upstream)."""
+        for t in tools:
+            self._add(t)
+
+    def remove_plugin_tools(self, names: list[str]) -> None:
+        drop = set(names)
+        self.tools = [t for t in self.tools if t.name not in drop]
 
     def openai_schema(self) -> list[dict]:
         return [{"type": "function",

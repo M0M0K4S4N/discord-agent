@@ -119,6 +119,17 @@ class RemindersCfg:
 
 
 @dataclass
+class PluginsCfg:
+    enabled: bool = True
+    dir: str = "plugins"         # relative to config root; plugin packages live here
+    auto_approve: bool = True    # false: agent-created plugins wait for /plugins approve
+    disabled: list[str] = field(default_factory=list)
+    max_files: int = 20          # files accepted per plugin_create call
+    max_file_bytes: int = 65536  # per-file size cap
+    config: dict = field(default_factory=dict)  # per-plugin settings, key = plugin name
+
+
+@dataclass
 class Config:
     bot_token: str
     discord: DiscordCfg
@@ -140,6 +151,7 @@ class Config:
     compression: CompressionCfg = field(default_factory=CompressionCfg)
     catchup: CatchupCfg = field(default_factory=CatchupCfg)
     reminders: RemindersCfg = field(default_factory=RemindersCfg)
+    plugins: PluginsCfg = field(default_factory=PluginsCfg)
 
 
 def _section(data: dict[str, Any], key: str) -> dict[str, Any]:
@@ -187,6 +199,7 @@ def load_config(path: str | Path) -> Config:
     comp = CompressionCfg(**_pick(CompressionCfg, _section(data, "compression")))
     catch = CatchupCfg(**_pick(CatchupCfg, _section(data, "catchup")))
     rem = RemindersCfg(**_pick(RemindersCfg, _section(data, "reminders")))
+    plug = PluginsCfg(**_pick(PluginsCfg, _section(data, "plugins")))
 
     return Config(
         bot_token=token,
@@ -212,4 +225,5 @@ def load_config(path: str | Path) -> Config:
         compression=comp,
         catchup=catch,
         reminders=rem,
+        plugins=plug,
     )

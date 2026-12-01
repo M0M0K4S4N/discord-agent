@@ -64,6 +64,17 @@ reminders:
   fire_template: "⏰ {mention} {text}"  # {mention} = <@user> or empty
   late_prefix: "(late — fired after restart) "
 
+plugins:
+  enabled: true            # in-process plugins the agent can create itself (plugin_* tools)
+  dir: plugins             # relative to this config file; plugin packages live here
+  auto_approve: true       # false = agent-created plugins wait for `/plugins approve`
+  disabled: []             # plugin names to skip at load
+  max_files: 20            # files accepted per plugin_create call
+  max_file_bytes: 65536    # per-file cap
+  # config:                # per-plugin settings, passed to the plugin as ctx.config
+  #   my_plugin:
+  #     city: Bangkok
+
 webui:
   enabled: false          # local web UI for editing config (form + raw)
   host: 127.0.0.1         # keep loopback unless you also set a token

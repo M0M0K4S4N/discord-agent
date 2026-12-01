@@ -110,6 +110,9 @@ class AgentBot(discord.Client):
     async def setup_hook(self) -> None:
         await self.mcp.start_all()
         self.registry.rebuild()
+        plug = self.registry.ctx.plugins
+        if plug is not None:
+            log.info("plugins: %s", plug.load_all())
         if self.cfg.webui.enabled:
             self.webui = WebUI(self)
             await self.webui.start()
@@ -129,11 +132,17 @@ class AgentBot(discord.Client):
         rem = self.registry.ctx.reminders
         if rem is not None:
             rem.start()  # fires anything that came due while offline (late prefix)
+        plug = self.registry.ctx.plugins
+        if plug is not None:
+            plug.start_all_tasks()  # plugin background loops may run now
 
     async def close(self) -> None:
         rem = self.registry.ctx.reminders
         if rem is not None:
             rem.stop()
+        plug = self.registry.ctx.plugins
+        if plug is not None:
+            await plug.stop_all_tasks()
         if self.webui is not None:
             await self.webui.stop()
         await self.mcp.close()
@@ -226,6 +235,31 @@ class AgentBot(discord.Client):
             text = await self.agent.compact_now(str(interaction.channel_id))
             await interaction.followup.send(text, ephemeral=True)
 
+        @self.tree.command(name="plugins", description="Manage plugins (admin)")
+        @app_commands.describe(action="list | reload | approve",
+                               name="plugin name (for reload/approve)")
+        async def plugins_cmd(interaction: discord.Interaction,
+                              action: str = "list", name: str = ""):
+            if not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "admin only — add your user id to `discord.admin_users` in config.yaml",
+                    ephemeral=True)
+                return
+            plug = self.registry.ctx.plugins
+            if plug is None:
+                await interaction.response.send_message("_plugins disabled_",
+                                                        ephemeral=True)
+                return
+            if action == "list":
+                out = plug.list()
+            elif action == "reload":
+                out = plug.reload(name) if name else plug.reload_all()
+            elif action == "approve":
+                out = plug.approve(name)
+            else:
+                out = f"unknown action '{action}' (list, reload, approve)"
+            await interaction.response.send_message(out[:1800], ephemeral=True)
+
         @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
         async def reload_cmd(interaction: discord.Interaction):
             if not self._is_admin(interaction.user.id):
@@ -251,10 +285,16 @@ class AgentBot(discord.Client):
             ident.reload()
         mcp_status = await self.mcp.reload(cfg.mcp_servers)
         self.registry.rebuild()
+        plug = self.registry.ctx.plugins
+        if plug is not None:
+            plug.cfg = cfg.plugins
+            plug_summary = plug.reload_all()
+        else:
+            plug_summary = "off"
         mcp_summary = ", ".join(f"{k}: {v}" for k, v in mcp_status.items()) or "none"
         ident_summary = f"identity: {ident.label}" if ident is not None else "identity: off"
         return (f"reloaded ✅ — {n_skills} skills, {len(self.registry.tools)} tools "
-                f"| MCP: {mcp_summary} | {ident_summary}")
+                f"| MCP: {mcp_summary} | plugins: {plug_summary} | {ident_summary}")
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or self.user is None:
@@ -273,6 +313,9 @@ class AgentBot(discord.Client):
         if not text.strip() and not has_attachments:
             return
         is_admin = self._is_admin(message.author.id)
+        plug = self.registry.ctx.plugins
+        if plug is not None:
+            plug.emit_message(message.author.display_name, text)
         async with target.typing():
             try:
                 payload = await build_message_payload(
