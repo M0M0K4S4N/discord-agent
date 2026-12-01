@@ -272,6 +272,53 @@ buttons:
 `knowledge.max_upload_mb` and by `max_doc_chars` on ingest — docs the agent saves at runtime
 live only in the DB, so back up `state/knowledge.db` to keep them.
 
+## Agent dashboard
+
+A second web surface, separate from the config editor: `/dash` is a cyber-styled wall of
+widgets that **the agent itself maintains** from chat. Nothing is hand-coded per card — the
+model renders data you ask for ("graph tool calls for the week", "watch my disk", "put a
+briefing card up") by calling tools, and every open browser updates instantly over a
+WebSocket.
+
+```yaml
+dashboard:
+  enabled: true
+  db: state/dashboard.db
+  max_widgets: 40
+  notify_keep: 100        # notifications kept for the alerts panel
+  live_refresh_s: 15      # fallback poll when a WebSocket cannot connect
+  agent_edit: true        # dash_* tools; false = read-only dashboard
+```
+
+Widgets are **structured data, not HTML** — the model picks a type and a payload, the page
+renders it, so an injected string can only ever become text:
+
+| type | payload |
+| --- | --- |
+| `metric` | `{value, unit?, delta?, trend?}` — one big number |
+| `stats` | `{items: [{label, value, hint?}]}` — 2×N label/value grid |
+| `bars` | `{items: [{label, value}], max?}` |
+| `line` | `{series: [numbers], labels?}` — sparkline with area fill |
+| `table` | `{columns: [...], rows: [[...]]}` |
+| `list` | `{items: [{title, meta?, badge?}]}` — checklist / feed |
+| `progress` | `{items: [{label, value, max}]}` |
+| `markdown` | `{text}` — headings, bullets, inline code |
+
+Tools: `dash_put(key, type, title?, payload, subtitle?, w?, accent?)` (upsert — the same key
+refreshes a card in place), `dash_widgets()`, `dash_delete(key)`, `dash_notify(title, body?,
+level?)`. Each accepts `w` (1-12 grid columns) and `accent`
+(`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid types and payloads come back as an error
+string naming the valid options, so the model can fix itself in the same turn.
+
+`dash_notify` pushes a toast **and** keeps a notification in the alerts panel (`notify_keep`
+ring buffer), so "tell me when it finishes" works without leaving a browser open on the tab.
+
+Endpoints (all under the same `webui.token` auth as the admin page, WebSocket via
+`?token=`): `GET /dash`, `GET /api/dash/state`, `GET /api/dash/ws`,
+`POST /api/dash/widget`, `POST /api/dash/delete`, `POST /api/dash/clear`,
+`POST /api/dash/notify`. The store is `state/dashboard.db` (SQLite, WAL-free, single
+connection in-process) — back it up with the rest of `state/`.
+
 ## Images
 
 Image attachments (png/jpg/gif/webp) are downloaded and sent to the model as base64 image parts,
