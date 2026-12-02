@@ -52,6 +52,8 @@ class LoadedPlugin:
     module: ModuleType
     tool_names: list[str]
     tasks: list[asyncio.Task] = field(default_factory=list)
+    tools: list[Tool] = field(default_factory=list)
+    self_test_error: str = ""
 
 
 class PluginManager:
@@ -121,37 +123,76 @@ class PluginManager:
         return data, str(pdir)
 
     def load(self, name: str) -> str:
-        if name in self.loaded:
-            self.unload(name)
         if not NAME_RE.fullmatch(name):
             return f"ERROR: invalid plugin name '{name}' (lowercase letters, digits, _)"
         if name in (self.cfg.disabled or []):
             return f"SKIP: plugin '{name}' is disabled by config"
+        if self.cfg.auto_approve is False and name in self.pending:
+            return (f"SKIP: plugin '{name}' is pending approval "
+                    f"(/plugins approve {name})")
+        cand, err = self._prepare(name)
+        if cand is None:
+            return err
+        prev = self.loaded.pop(name, None)
+        if prev is not None and not prev.self_test_error and cand.self_test_error:
+            # A version that is serving fine is never replaced by one whose own
+            # smoke test fails — that is exactly how a half-finished rewrite
+            # used to go live and start throwing at tool-call time.
+            self.loaded[name] = prev
+            self._discard_module(cand.module.__name__)
+            try:
+                cand.instance.teardown()
+            except Exception:  # noqa: BLE001 — never loaded, nothing to stop
+                pass
+            return (f"ERROR: self_test of plugin '{name}' failed: "
+                    f"{cand.self_test_error} — kept the running version")
+        if prev is not None:
+            self._retire(prev)
+        self.registry.add_plugin_tools(cand.tools)
+        self.loaded[name] = cand
+        self.pending.discard(name)
+        if cand.self_test_error:
+            self.errors[name] = f"self_test failed: {cand.self_test_error}"
+        else:
+            self.errors.pop(name, None)
+        if self._started:
+            self._start_tasks(cand)
+        log.info("loaded plugin '%s' (%d tools)", name, len(cand.tool_names))
+        msg = f"loaded plugin '{name}' ({len(cand.tool_names)} tool(s))"
+        if cand.self_test_error:
+            msg += f" — WARNING: self_test failed: {cand.self_test_error}"
+        return msg
+
+    def _prepare(self, name: str) -> tuple[LoadedPlugin | None, str]:
+        """Build a candidate version without touching the live registry.
+
+        Everything that can fail happens here — manifest, compile, import,
+        Plugin subclass, tool names, setup() — so load() only swaps once the
+        candidate is known good. A broken rewrite therefore leaves the version
+        that is already running in place instead of taking the plugin offline.
+        """
         m = self._read_manifest(name)
         if isinstance(m, str):
-            return m
+            return None, m
         data, _ = m
         ver = data.get("api_version")
         if ver != API_VERSION:
-            return (f"ERROR: plugin '{name}' needs api_version {ver}, "
-                    f"this bot speaks {API_VERSION}")
+            return None, (f"ERROR: plugin '{name}' needs api_version {ver}, "
+                          f"this bot speaks {API_VERSION}")
         entry = str(data.get("entry") or "main.py")
         pdir = self.root / name
         entry_path = pdir / entry
         if not entry_path.is_file():
-            return f"ERROR: entry '{entry}' not found in plugin '{name}'"
-        if self.cfg.auto_approve is False and name in self.pending:
-            return (f"SKIP: plugin '{name}' is pending approval "
-                    f"(/plugins approve {name})")
+            return None, f"ERROR: entry '{entry}' not found in plugin '{name}'"
         try:
             source = entry_path.read_text(encoding="utf-8")
             compile(source, str(entry_path), "exec")
         except SyntaxError as e:
             msg = f"SyntaxError in {entry}: {e.msg} (line {e.lineno})"
             self.errors[name] = msg
-            return f"ERROR: {msg}"
+            return None, f"ERROR: {msg}"
         except OSError as e:
-            return f"ERROR: cannot read {entry}: {e}"
+            return None, f"ERROR: cannot read {entry}: {e}"
 
         mod_name = f"botplug_{name}_{uuid.uuid4().hex[:6]}"
         try:
@@ -176,18 +217,22 @@ class PluginManager:
             msg = f"{type(e).__name__}: {e}"
             self.errors[name] = msg
             log.warning("plugin '%s' failed to load: %s", name, msg)
-            return f"ERROR: loading plugin '{name}' failed: {msg}"
+            return None, f"ERROR: loading plugin '{name}' failed: {msg}"
 
+        current = self.loaded.get(name)
+        owned = set(current.tool_names) if current is not None else set()
         names: list[str] = []
         tools: list[Tool] = []
         for t in ptools:
             if not TOOL_NAME_RE.fullmatch(t.name or ""):
                 self._discard_module(mod_name)
-                return f"ERROR: plugin '{name}' tool name '{t.name}' is invalid"
-            if any(x.name == t.name for x in self.registry.tools):
+                return None, f"ERROR: plugin '{name}' tool name '{t.name}' is invalid"
+            # The version being replaced still owns its names in the registry —
+            # only a name belonging to *something else* is a real collision.
+            if any(x.name == t.name and x.name not in owned for x in self.registry.tools):
                 self._discard_module(mod_name)
-                return (f"ERROR: tool name '{t.name}' (plugin '{name}') "
-                        f"already exists — pick another")
+                return None, (f"ERROR: tool name '{t.name}' (plugin '{name}') "
+                              f"already exists — pick another")
             tools.append(_wrap_tool(name, t))
             names.append(t.name)
 
@@ -198,31 +243,41 @@ class PluginManager:
             msg = f"{type(e).__name__}: {e}"
             self.errors[name] = msg
             log.warning("plugin '%s' setup failed: %s", name, msg)
-            return f"ERROR: setup of plugin '{name}' failed: {msg}"
+            return None, f"ERROR: setup of plugin '{name}' failed: {msg}"
 
-        self.registry.add_plugin_tools(tools)
-        lp = LoadedPlugin(name=name, instance=instance, module=module, tool_names=names)
-        self.loaded[name] = lp
-        self.pending.discard(name)
-        self.errors.pop(name, None)
-        if self._started:
-            self._start_tasks(lp)
-        log.info("loaded plugin '%s' (%d tools)", name, len(names))
-        return f"loaded plugin '{name}' ({len(names)} tool(s))"
+        test = getattr(instance, "self_test", None)
+        if callable(test):
+            try:
+                test()
+            except Exception as e:  # noqa: BLE001 — the whole point: fail here, not live
+                # Not fatal on a first load (the bot boots with a flaky network);
+                # fatal on a rewrite, where a working version is already serving.
+                err = f"{type(e).__name__}: {e}"
+                log.warning("plugin '%s' self_test failed: %s", name, err)
+                return LoadedPlugin(name=name, instance=instance, module=module,
+                                    tool_names=names, tools=tools,
+                                    self_test_error=err), ""
 
-    def unload(self, name: str) -> str:
-        lp = self.loaded.pop(name, None)
-        if lp is None:
-            return f"plugin '{name}' is not loaded"
+        return LoadedPlugin(name=name, instance=instance, module=module,
+                            tool_names=names, tools=tools), ""
+
+    def _retire(self, lp: LoadedPlugin) -> None:
+        """Stop tasks, tear down, drop the tools and the module of a version."""
         for t in lp.tasks:
             t.cancel()
             self._dying.append(t)
         try:
             lp.instance.teardown()
-        except Exception:  # noqa: BLE001 — a broken teardown must not block unload
-            log.exception("teardown of plugin '%s' failed", name)
+        except Exception:  # noqa: BLE001 — a broken teardown must not block the swap
+            log.exception("teardown of plugin '%s' failed", lp.name)
         self.registry.remove_plugin_tools(lp.tool_names)
         self._discard_module(lp.module.__name__)
+
+    def unload(self, name: str) -> str:
+        lp = self.loaded.pop(name, None)
+        if lp is None:
+            return f"plugin '{name}' is not loaded"
+        self._retire(lp)
         log.info("unloaded plugin '%s'", name)
         return f"unloaded plugin '{name}'"
 
@@ -234,11 +289,21 @@ class PluginManager:
         return self.load(name)
 
     def reload_all(self) -> str:
-        if not self.discover():
+        names = self.discover()
+        if not names:
             return "no plugins installed"
-        for n in list(self.loaded):
-            self.unload(n)
-        return self.load_all()
+        for gone in [n for n in self.loaded if n not in names]:
+            self.unload(gone)  # directory removed from disk
+        ok = failed = skipped = 0
+        for n in names:
+            msg = self.load(n)  # prepare-first: a broken version keeps the old one running
+            if msg.startswith("ERROR"):
+                failed += 1
+            elif msg.startswith("SKIP"):
+                skipped += 1
+            else:
+                ok += 1
+        return f"{ok} loaded, {failed} failed, {skipped} disabled"
 
     # ---------- agent-facing create / delete / read / approve ----------
 
@@ -267,6 +332,8 @@ class PluginManager:
                 except SyntaxError as e:
                     return (f"ERROR: {rel}: SyntaxError: {e.msg} (line {e.lineno}) "
                             f"— fix it and call plugin_create again")
+        was_loaded = name in self.loaded
+        snap = self._snapshot(name) if was_loaded else {}
         pdir.mkdir(parents=True, exist_ok=True)
         for rel, content in files.items():
             target = pdir / str(rel)
@@ -278,7 +345,46 @@ class PluginManager:
             self.pending.add(name)
             return (f"plugin '{name}' written ({len(files)} file(s)) — PENDING "
                     f"APPROVAL: an admin must run /plugins approve {name}")
-        return self.load(name)
+        msg = self.load(name)
+        if not msg.startswith("ERROR") or not snap:
+            return msg
+        # The rewrite did not load. Put the previous files back so the running
+        # version and the disk agree — a failed edit never half-lands.
+        self._restore(name, snap)
+        back = self.load(name)
+        return (f"{msg}\nThe previous version of '{name}' was restored ({back}). "
+                f"Fix the error and call plugin_create again.")
+
+    def _snapshot(self, name: str) -> dict[str, str]:
+        """Read the text files of a plugin directory for rollback."""
+        pdir = self.root / name
+        out: dict[str, str] = {}
+        if not pdir.is_dir():
+            return out
+        for p in pdir.rglob("*"):
+            if "__pycache__" in p.parts or not p.is_file():
+                continue
+            if p.suffix.lower() not in ALLOWED_SUFFIXES and p.name != "plugin.yaml":
+                continue
+            try:
+                out[str(p.relative_to(pdir))] = p.read_text(encoding="utf-8")
+            except OSError:
+                pass
+        return out
+
+    def _restore(self, name: str, snap: dict[str, str]) -> None:
+        """Write a snapshot back, dropping files the failed edit added."""
+        pdir = self.root / name
+        current = self._snapshot(name)
+        for rel in set(current) - set(snap):
+            try:
+                (pdir / rel).unlink()
+            except OSError:
+                pass
+        for rel, text in snap.items():
+            target = pdir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
 
     def delete(self, name: str) -> str:
         if not NAME_RE.fullmatch(name or ""):

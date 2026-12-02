@@ -271,3 +271,96 @@ def test_plugin_read_path_jail(tmp_path):
     mgr.create("dice", {"main.py": HELLO_MAIN})
     assert "|" in mgr.read("dice", "main.py")  # numbered content
     assert "escapes" in mgr.read("dice", "../config.yaml")
+
+
+# ---------- draft-then-swap: a bad rewrite must never go live ----------
+
+IMPORT_BOOM = 'raise RuntimeError("kaboom at import")\n'
+
+SELF_TEST_MAIN = '''\
+"""Plugin that refuses to load when its self_test fails."""
+from bot.plugin_api import Plugin as BasePlugin, PluginTool
+
+
+class Plugin(BasePlugin):
+    def setup(self):
+        self.ready = False
+
+    def self_test(self):
+        if not self.ready:
+            raise RuntimeError("dependencies are not ready")
+
+    def tools(self):
+        return [PluginTool(name="never", description="n/a",
+                           parameters={"type": "object", "properties": {}},
+                           handler=self._h)]
+
+    async def _h(self, args, session):
+        return "never"
+'''
+
+GOOD_SELF_TEST_MAIN = SELF_TEST_MAIN.replace("if not self.ready:", "if False:")
+
+
+def test_broken_reload_keeps_the_running_version(tmp_path):
+    mgr, reg = make(tmp_path)
+    mgr.create("dice", {"main.py": HELLO_MAIN})
+    (mgr.root / "dice" / "main.py").write_text(IMPORT_BOOM, encoding="utf-8")
+    msg = mgr.reload("dice")
+    assert msg.startswith("ERROR") and "kaboom" in msg
+    # the old version is still the one serving the tool
+    assert "dice" in mgr.loaded
+    assert "roll_dice" in tool_names(reg)
+    out = asyncio.run(reg.dispatch("roll_dice", {"dice": "3d8"}, is_admin=True))
+    assert out == "rolled: 3d8"
+
+
+def test_failed_create_restores_previous_files(tmp_path):
+    mgr, reg = make(tmp_path)
+    mgr.create("dice", {"main.py": HELLO_MAIN})
+    msg = mgr.create("dice", {"main.py": IMPORT_BOOM})
+    assert msg.startswith("ERROR") and "restored" in msg
+    assert (mgr.root / "dice" / "main.py").read_text(encoding="utf-8") == HELLO_MAIN
+    assert "dice" in mgr.loaded
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=True)).startswith("rolled:")
+
+
+def test_self_test_failure_keeps_running_version(tmp_path):
+    mgr, reg = make(tmp_path)
+    write_plugin(mgr.root, "needy", main=GOOD_SELF_TEST_MAIN)
+    assert mgr.load("needy").startswith("loaded")
+    # a rewrite whose smoke test fails must not replace the working version
+    (mgr.root / "needy" / "main.py").write_text(SELF_TEST_MAIN, encoding="utf-8")
+    msg = mgr.reload("needy")
+    assert msg.startswith("ERROR") and "self_test" in msg and "kept" in msg
+    assert mgr.loaded["needy"].self_test_error == ""
+    assert "never" in tool_names(reg)
+    assert asyncio.run(reg.dispatch("never", {}, is_admin=True)) == "never"
+
+
+def test_self_test_failure_on_first_load_loads_with_warning(tmp_path):
+    # first boot with a flaky dependency: keep the tools, record the error
+    mgr, reg = make(tmp_path)
+    write_plugin(mgr.root, "needy", main=SELF_TEST_MAIN)
+    msg = mgr.load("needy")
+    assert msg.startswith("loaded") and "WARNING: self_test failed" in msg
+    assert "never" in tool_names(reg)
+    assert "self_test failed" in mgr.errors["needy"]
+
+
+def test_passing_self_test_loads(tmp_path):
+    mgr, reg = make(tmp_path)
+    write_plugin(mgr.root, "fine", main=GOOD_SELF_TEST_MAIN)
+    assert mgr.load("fine").startswith("loaded")
+    assert "never" in tool_names(reg)
+
+
+def test_reload_all_survives_one_broken_plugin(tmp_path):
+    mgr, reg = make(tmp_path)
+    mgr.create("dice", {"main.py": HELLO_MAIN})
+    mgr.create("ticker", {"main.py": TICKER_MAIN})
+    (mgr.root / "ticker" / "main.py").write_text(IMPORT_BOOM, encoding="utf-8")
+    out = mgr.reload_all()
+    assert "1 loaded, 1 failed" in out
+    assert "dice" in mgr.loaded and "ticker" in mgr.loaded  # broken one kept serving
+    assert "roll_dice" in tool_names(reg)
