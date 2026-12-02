@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS widgets (
     w INTEGER NOT NULL DEFAULT 4,
     pos INTEGER NOT NULL DEFAULT 0,
     accent TEXT NOT NULL DEFAULT 'cyan',
+    live TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -216,6 +217,9 @@ def normalize_widget(data: dict, *, existing: dict | None = None) -> dict:
     if accent not in ACCENTS:
         raise ValueError(f"accent must be one of: {', '.join(ACCENTS)}")
     pos = int(src.get("pos") or (existing or {}).get("pos") or 0)
+    live = str(src.get("live") or (existing or {}).get("live") or "").strip().lower()
+    if live and not KEY_RE.match(live):
+        raise ValueError("live must be a feed name like 'resources' or 'uptime'")
     return {
         "key": key,
         "type": kind,
@@ -225,6 +229,7 @@ def normalize_widget(data: dict, *, existing: dict | None = None) -> dict:
         "w": w,
         "pos": pos,
         "accent": accent,
+        "live": live,
     }
 
 
@@ -238,6 +243,7 @@ def _row_to_widget(row: sqlite3.Row) -> dict:
         "w": row["w"],
         "pos": row["pos"],
         "accent": row["accent"],
+        "live": row["live"] or None,
         "updated_at": row["updated_at"],
     }
 
@@ -254,7 +260,14 @@ class DashboardStore:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the first release (idempotent)."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(widgets)")}
+        if "live" not in have:
+            self.conn.execute("ALTER TABLE widgets ADD COLUMN live TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -285,20 +298,28 @@ class DashboardStore:
             pos = merged["pos"] or (max((w["pos"] for w in self.widgets()), default=0) + 1)
             merged["pos"] = pos
             self.conn.execute(
-                "INSERT INTO widgets (key, type, title, subtitle, payload, w, pos, accent,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO widgets (key, type, title, subtitle, payload, w, pos, accent, live,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (merged["key"], merged["type"], merged["title"], merged["subtitle"],
                  json.dumps(merged["payload"], ensure_ascii=False), merged["w"], pos,
-                 merged["accent"], ts, ts))
+                 merged["accent"], merged["live"], ts, ts))
         else:
             self.conn.execute(
                 "UPDATE widgets SET type=?, title=?, subtitle=?, payload=?, w=?, pos=?,"
-                " accent=?, updated_at=? WHERE key=?",
+                " accent=?, live=?, updated_at=? WHERE key=?",
                 (merged["type"], merged["title"], merged["subtitle"],
                  json.dumps(merged["payload"], ensure_ascii=False), merged["w"],
-                 merged["pos"], merged["accent"], ts, merged["key"]))
+                 merged["pos"], merged["accent"], merged["live"], ts, merged["key"]))
         self.conn.commit()
         return self.get(merged["key"]) or {}
+
+    def set_payload(self, key: str, payload: dict) -> dict | None:
+        """Replace one widget's payload (used by live feeds). No restyle, no revalidate."""
+        self.conn.execute(
+            "UPDATE widgets SET payload = ?, updated_at = ? WHERE key = ?",
+            (json.dumps(payload, ensure_ascii=False), _now(), str(key).lower()))
+        self.conn.commit()
+        return self.get(str(key).lower())
 
     def remove(self, key: str) -> bool:
         cur = self.conn.execute("DELETE FROM widgets WHERE key = ?", (key,))
@@ -377,6 +398,8 @@ class Dashboard:
     cfg: Any
     store: DashboardStore
     hub: DashboardHub
+    live_sources: dict[str, Any] = field(default_factory=dict)
+    _task: Any = None
 
     @classmethod
     def open(cls, cfg: Any, db_path: str | Path) -> "Dashboard":
@@ -384,7 +407,65 @@ class Dashboard:
         return cls(cfg=cfg, store=store, hub=DashboardHub())
 
     def close(self) -> None:
+        self.stop()
         self.store.close()
+
+    # ---------- live feeds ----------
+
+    def set_live_sources(self, sources: dict[str, Any] | None) -> None:
+        """Register the payload builders a widget may name in `live`."""
+        self.live_sources = dict(sources or {})
+
+    def feed_names(self) -> list[str]:
+        return sorted(self.live_sources)
+
+    def tick(self) -> list[dict]:
+        """Recompute every live widget; return the ones whose payload changed."""
+        changed = []
+        if not self.live_sources:
+            return changed
+        for w in self.store.widgets():
+            feed = self.live_sources.get(w.get("live") or "")
+            if feed is None:
+                continue
+            try:
+                payload = feed()
+            except Exception as e:  # a broken feed must not kill the loop
+                log.warning("dashboard: live feed %s failed: %s", w.get("live"), e)
+                continue
+            if not isinstance(payload, dict) or payload == w["payload"]:
+                continue
+            fresh = self.store.set_payload(w["key"], payload)
+            if fresh:
+                changed.append(fresh)
+        return changed
+
+    async def start(self) -> None:
+        """Background loop: every live_refresh_s, push changed live widgets."""
+        if self._task is not None or not self.live_sources:
+            return
+        self._task = asyncio.create_task(self._loop())
+        log.info("dashboard: live feeds %s every %ss", ", ".join(self.feed_names()),
+                 self._interval())
+
+    def stop(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+
+    def _interval(self) -> int:
+        return max(1, int(getattr(self.cfg, "live_refresh_s", 15) or 15))
+
+    async def _loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self._interval())
+                for widget in self.tick():
+                    await self.hub.broadcast({"type": "widget", "widget": widget})
+        except asyncio.CancelledError:
+            return
+
+    # ---------- mutations ----------
 
     def state(self, notify_limit: int = 20) -> dict:
         return {
@@ -392,9 +473,15 @@ class Dashboard:
             "notifications": self.store.notifications(notify_limit),
             "live_refresh_s": int(getattr(self.cfg, "live_refresh_s", 15) or 15),
             "max_widgets": int(getattr(self.cfg, "max_widgets", 40) or 40),
+            "live_feeds": self.feed_names(),
         }
 
     async def save(self, data: dict) -> dict:
+        live = str((data or {}).get("live") or "").strip().lower()
+        if live and live not in self.live_sources:
+            raise ValueError(
+                f"unknown live feed {live!r} — available: "
+                f"{', '.join(self.feed_names()) or 'none'}")
         widget = self.store.save(data)
         await self.hub.broadcast({"type": "widget", "widget": widget})
         return widget
@@ -439,17 +526,20 @@ async def _dash_widgets(ctx) -> str:
 
 
 async def _dash_put(ctx, key: str, type: str, title: str = "", payload: Any = None,
-                    subtitle: str = "", w: int = 4, accent: str = "cyan") -> str:
+                    subtitle: str = "", w: int = 4, accent: str = "cyan",
+                    live: str = "") -> str:
     dash = getattr(ctx, "dashboard", None)
     if dash is None:
         return "ERROR: dashboard is disabled (dashboard.enabled)"
     try:
         widget = await dash.save({"key": key, "type": type, "title": title,
                                   "subtitle": subtitle, "payload": _as_json(payload),
-                                  "w": w, "accent": accent})
+                                  "w": w, "accent": accent, "live": live})
     except ValueError as e:
         return f"ERROR: {e}"
-    return (f"saved '{widget['key']}' ({widget['type']}) — the dashboard updates live, "
+    tail = (f", live feed '{widget['live']}' pushes changes every "
+            f"{dash._interval()}s") if widget.get("live") else ""
+    return (f"saved '{widget['key']}' ({widget['type']}){tail} — the dashboard updates live, "
             f"{len(dash.store.widgets())} widgets total")
 
 
@@ -620,6 +710,12 @@ button:hover{border-color:var(--cyan);color:var(--cyan);box-shadow:0 0 14px rgba
 .card::after{bottom:6px;right:6px;border-left:0;border-top:0}
 .card.cyan{color:var(--cyan)} .card.magenta{color:var(--magenta)}
 .card.lime{color:var(--lime)} .card.amber{color:var(--amber)} .card.violet{color:var(--violet)}
+.card .lv{display:inline-block;width:6px;height:6px;margin-left:8px;border-radius:50%;
+  background:currentColor;box-shadow:0 0 8px currentColor;animation:pulse 2s infinite;
+  vertical-align:middle}
+.card.flash{animation:flash .8s ease-out}
+@keyframes flash{0%{box-shadow:inset 0 0 0 1px currentColor,0 0 22px -6px currentColor}
+  100%{box-shadow:none}}
 .card:hover{border-color:currentColor}
 .card .bar{position:absolute;left:0;top:0;bottom:0;width:2px;background:currentColor;
   box-shadow:0 0 16px currentColor}
@@ -820,11 +916,12 @@ function render(){
       e.g. “add a metric widget for uptime”</div>`;
     return;
   }
-  grid.innerHTML = list.map(w=>`<div class="card ${esc(w.accent)}" data-w="${w.w}"
+  grid.innerHTML = list.map(w=>`<div class="card ${esc(w.accent)}" data-key="${esc(w.key)}" data-w="${w.w}"
       style="--w:${w.w}">
       <div class="bar"></div>
       <div class="badge-time">${hhmm(w.updated_at)}</div>
-      <h2>${esc(w.title)}</h2><div class="sub">${esc(w.subtitle||w.key)}</div>
+      <h2>${esc(w.title)}${w.live?`<i class="lv" title="live feed: ${esc(w.live)}"></i>`:''}</h2>
+      <div class="sub">${esc(w.subtitle||w.key)}</div>
       <div class="body">${body(w)}</div></div>`).join('');
 }
 
@@ -863,7 +960,15 @@ function applyState(s){
     `// ${new Date().toLocaleTimeString()} · ${widgets.size} widgets · ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
 }
 
-function upsert(w){ widgets.set(w.key, w); render(); }
+function upsert(w){
+  const prev = widgets.get(w.key);
+  widgets.set(w.key, w);
+  render();
+  if (prev && prev.updated_at !== w.updated_at){
+    const el = document.querySelector('.card[data-key="'+w.key+'"]');
+    if (el){ el.classList.add('flash'); setTimeout(()=>el.classList.remove('flash'), 800); }
+  }
+}
 
 function setLive(on, txt){
   document.getElementById('live').classList.toggle('off', !on);
@@ -892,7 +997,7 @@ async function poll(){
     const r = await api('/api/dash/state');
     if (!r.ok) throw new Error(r.status);
     applyState(await r.json());
-    setLive(true, 'poll');
+    setLive(true, ws && !ws.__closed ? 'live' : 'poll');
   } catch(e){ setLive(false, 'offline'); }
 }
 
@@ -906,7 +1011,9 @@ document.addEventListener('keydown', e => {
 });
 
 poll(); connect();
-setInterval(() => { if (!ws || ws.__closed) poll(); }, Math.max(5, REFRESH_S) * 1000);
+// Always keep a slow HTTP poll running: a WebSocket can go half-dead (sleep, proxy)
+// without firing onclose, and then the page would look frozen while claiming "live".
+setInterval(poll, Math.max(10, REFRESH_S) * 1000);
 </script>
 </body></html>
 """

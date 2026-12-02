@@ -14,6 +14,7 @@ from bot.gateway import AgentBot
 from bot.history import History
 from bot.identity import IdentityStore
 from bot.knowledge import KnowledgeStore
+from bot.livedata import feeds
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
 from bot.plugins import PluginManager
@@ -89,6 +90,12 @@ def main() -> None:
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
     history = History(cfg.config_root / cfg.history.db if cfg.history.enabled else None)
+    if dash is not None:
+        dash.set_live_sources(feeds(
+            started_at=stats.started_at,
+            stats=stats,
+            history_db=cfg.config_root / cfg.history.db if cfg.history.enabled else None,
+            root=cfg.config_root))
     if state_dir is not None and cfg.history.enabled:
         n_hist = history.migrate_json_sessions(state_dir)
         if n_hist:

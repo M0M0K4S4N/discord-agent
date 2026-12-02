@@ -138,8 +138,12 @@ class AgentBot(discord.Client):
         plug = self.registry.ctx.plugins
         if plug is not None:
             plug.start_all_tasks()  # plugin background loops may run now
+        if self.dashboard is not None:
+            await self.dashboard.start()  # live widgets start moving once we're up
 
     async def close(self) -> None:
+        if self.dashboard is not None:
+            self.dashboard.stop()
         rem = self.registry.ctx.reminders
         if rem is not None:
             rem.stop()
@@ -311,6 +315,8 @@ class AgentBot(discord.Client):
             self.dashboard.cfg = cfg.dashboard
             self.dashboard.store.max_widgets = cfg.dashboard.max_widgets
             self.dashboard.store.notify_keep = cfg.dashboard.notify_keep
+            self.dashboard.stop()  # restart so a changed live_refresh_s takes effect
+            await self.dashboard.start()
         n_skills = self.skills.reload()
         ident = self.agent.identity
         if ident is not None:

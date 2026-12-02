@@ -169,7 +169,7 @@ class DashboardCfg:
     db: str = "state/dashboard.db"       # relative to config root; SQLite
     max_widgets: int = 40                # cap on stored widgets
     notify_keep: int = 100               # notifications kept for the bell list
-    live_refresh_s: int = 15             # fallback poll interval (WebSocket is primary)
+    live_refresh_s: int = 15             # live feeds recompute + push interval (s)
     agent_edit: bool = True              # expose dash_* tools to the model
     max_payload_chars: int = 16000       # per-widget JSON cap
 

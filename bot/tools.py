@@ -543,6 +543,8 @@ class ToolRegistry:
                 "bars {items:[{label,value}],max?}; line {series:[numbers],labels?}; "
                 "table {columns,rows}; list {items:[{title,meta,badge}]}; "
                 "progress {items:[{label,value,max}]}; markdown {text}. "
+                "Pass `live` (uptime/tokens/resources/activity) instead of a payload that "
+                "goes stale: the bot recomputes it every few seconds and pushes changes. "
                 "The page is live — the user sees the change immediately.",
                 {"type": "object",
                  "properties": {
@@ -555,8 +557,12 @@ class ToolRegistry:
                                  "description": "shape depends on type (see description)"},
                      "w": {"type": "integer", "minimum": 1, "maximum": 12,
                            "description": "width in a 12-column grid (default 4)"},
-                     "accent": {"type": "string", "enum": list(ACCENTS)}},
-                 "required": ["key", "type", "payload"], "additionalProperties": False},
+                     "accent": {"type": "string", "enum": list(ACCENTS)},
+                     "live": {"type": "string",
+                              "description": "server-computed feed: uptime, tokens, "
+                                             "resources, activity — omits the need to "
+                                             "refresh the payload yourself"}},
+                 "required": ["key", "type"], "additionalProperties": False},
                 _dash_put))
             self._add(Tool(
                 "dash_delete",

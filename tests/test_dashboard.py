@@ -293,3 +293,119 @@ def test_page_renders_widgets_from_the_store(dash):
         finally:
             await client.close()
     asyncio.run(drive())
+
+
+# ---------- live feeds ----------
+
+def test_old_database_gains_the_live_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE widgets (key TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,"
+        " subtitle TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '{}',"
+        " w INTEGER NOT NULL DEFAULT 4, pos INTEGER NOT NULL DEFAULT 0,"
+        " accent TEXT NOT NULL DEFAULT 'cyan', created_at TEXT NOT NULL,"
+        " updated_at TEXT NOT NULL)")
+    conn.execute("INSERT INTO widgets VALUES ('a','metric','A','','{}',4,1,'cyan','x','x')")
+    conn.commit()
+    conn.close()
+
+    s = DashboardStore(path, max_widgets=3, notify_keep=4)
+    try:
+        assert s.get("a")["live"] is None
+        assert s.save({"key": "b", "type": "metric", "live": "uptime"})["live"] == "uptime"
+    finally:
+        s.close()
+
+
+def test_live_name_is_validated(dash):
+    with pytest.raises(ValueError, match="unknown live feed"):
+        asyncio.run(dash.save({"key": "x", "type": "metric", "live": "nope"}))
+    with pytest.raises(ValueError, match="live must be a feed name"):
+        normalize_widget({"key": "x", "type": "metric", "live": "not a slug"})
+
+
+def test_tick_updates_only_when_payload_moves(dash):
+    seen = {"n": 0}
+
+    def counter():
+        seen["n"] += 1
+        return {"value": seen["n"]}
+
+    dash.set_live_sources({"counter": counter, "boom": lambda: 1 / 0})
+    w = asyncio.run(dash.save({"key": "cnt", "type": "metric", "title": "C", "live": "counter"}))
+    assert w["live"] == "counter"
+    assert dash.state()["live_feeds"] == ["boom", "counter"]
+    assert [x["payload"] for x in dash.tick()] == [{"value": 1}]
+    assert [x["payload"] for x in dash.tick()] == [{"value": 2}]
+
+    # a feed that settles stops pushing
+    dash.set_live_sources({"counter": lambda: {"value": "same"}})
+    dash.store.set_payload("cnt", {})
+    assert [x["key"] for x in dash.tick()] == ["cnt"]
+    assert dash.tick() == []
+
+    # a feed that raises is skipped, never fatal
+    dash.set_live_sources({"boom": lambda: 1 / 0})
+    asyncio.run(dash.save({"key": "bad", "type": "metric", "live": "boom"}))
+    assert dash.tick() == []
+
+
+def test_live_loop_pushes_over_websocket(dash):
+    dash.set_live_sources({"static": lambda: {"value": "same"}})
+
+    async def drive():
+        ws = FakeWS()
+        await dash.hub.add(ws)
+        await dash.save({"key": "s", "type": "metric", "title": "S", "live": "static",
+                         "payload": {"value": "old"}})
+        dash.cfg.live_refresh_s = 1
+        await dash.start()
+        await asyncio.sleep(1.3)
+        dash.stop()
+        pushes = [m for m in ws.sent if m["type"] == "widget" and m["widget"]["key"] == "s"]
+        assert pushes and pushes[-1]["widget"]["payload"] == {"value": "same"}
+
+    asyncio.run(drive())
+
+
+def test_livedata_uptime_text():
+    from bot.livedata import uptime_text
+    now = 1_000_000.0
+    assert uptime_text(now, now) == "0m"
+    assert uptime_text(now - 90, now) == "1m"
+    assert uptime_text(now - 3725, now) == "1h02m"
+    assert uptime_text(now - 90_000, now) == "1d01h"
+
+
+def test_livedata_resources_stay_in_range(tmp_path):
+    from bot.livedata import feeds
+    out = feeds(started_at=0, stats=None, history_db=None, root=tmp_path)["resources"]()
+    labels = [i["label"] for i in out["items"]]
+    assert "disk" in labels and "cpu" in labels
+    for item in out["items"]:
+        assert item["max"] == 100 and 0 <= item["value"] <= 100
+
+
+def test_livedata_activity_reads_history(tmp_path):
+    import sqlite3
+    import time
+
+    from bot.livedata import activity
+
+    db = tmp_path / "history.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, ts REAL, role TEXT, content TEXT)")
+    now = time.time()
+    conn.executemany("INSERT INTO messages (ts, role, content) VALUES (?, 'user', 'hi')",
+                     [(now - 60,), (now - 120,), (now - 5 * 86400,)])
+    conn.commit()
+    conn.close()
+
+    out = activity(db, days=7, now=now)
+    assert len(out["items"]) == 7
+    assert out["items"][-1]["value"] == 2            # today
+    assert out["items"][-6]["value"] == 1            # five days back
+    assert activity(tmp_path / "missing.db", days=3)["items"][-1]["value"] == 0
