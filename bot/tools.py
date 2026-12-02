@@ -603,7 +603,7 @@ class ToolRegistry:
                 _dash_put))
             self._add(Tool(
                 "dash_delete",
-                "Remove a widget from the dashboard by key.",
+                "Remove a widget completely — from the dashboard and from the library — by key.",
                 {"type": "object",
                  "properties": {"key": {"type": "string"}},
                  "required": ["key"], "additionalProperties": False},
