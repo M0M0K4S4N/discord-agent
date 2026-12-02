@@ -286,7 +286,7 @@ dashboard:
   db: state/dashboard.db
   max_widgets: 40
   notify_keep: 100        # notifications kept for the alerts panel
-  live_refresh_s: 15      # fallback poll when a WebSocket cannot connect
+  live_refresh_s: 15      # live feeds recompute + push every N seconds (also the page poll)
   agent_edit: true        # dash_* tools; false = read-only dashboard
 ```
 
@@ -304,11 +304,28 @@ renders it, so an injected string can only ever become text:
 | `progress` | `{items: [{label, value, max}]}` |
 | `markdown` | `{text}` — headings, bullets, inline code |
 
-Tools: `dash_put(key, type, title?, payload, subtitle?, w?, accent?)` (upsert — the same key
-refreshes a card in place), `dash_widgets()`, `dash_delete(key)`, `dash_notify(title, body?,
+Tools: `dash_put(key, type, title?, payload?, subtitle?, w?, accent?, live?)` (upsert — the same
+key refreshes a card in place), `dash_widgets()`, `dash_delete(key)`, `dash_notify(title, body?,
 level?)`. Each accepts `w` (1-12 grid columns) and `accent`
 (`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid types and payloads come back as an error
 string naming the valid options, so the model can fix itself in the same turn.
+
+A widget payload is static unless the card names a **live feed** — `dash_put(..., live="resources")`
+leaves `payload` out entirely:
+
+| feed | type | what it shows |
+| --- | --- | --- |
+| `uptime` | `metric` | how long the gateway has been running |
+| `tokens` | `stats` | in/out tokens, LLM calls, messages |
+| `resources` | `progress` | disk, process RAM share, load average |
+| `activity` | `bars` | user messages per day, last 7 days |
+
+The bot recomputes those every `live_refresh_s` and broadcasts only the cards whose numbers
+actually moved, so they animate without anyone calling `dash_put` again (the page flashes the
+card and marks it with a live dot). The browser also keeps a slow HTTP poll as a safety net for
+half-dead WebSockets. Feeds are computed in-process from `bot/livedata.py`
+(`feeds(started_at, stats, history_db, root)`) — add your own by registering a builder with
+`dashboard.set_live_sources({...})`.
 
 `dash_notify` pushes a toast **and** keeps a notification in the alerts panel (`notify_keep`
 ring buffer), so "tell me when it finishes" works without leaving a browser open on the tab.

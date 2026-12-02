@@ -98,7 +98,7 @@ dashboard:                # /dash — the live wall of widgets the agent builds 
   db: state/dashboard.db  # relative to this config file; SQLite
   max_widgets: 40         # cap on stored widgets
   notify_keep: 100        # notifications kept for the alerts panel
-  live_refresh_s: 15      # fallback poll interval (WebSocket pushes are primary)
+  live_refresh_s: 15      # live feeds recompute + push every N seconds (also the page poll)
   agent_edit: true        # let the model add/update/remove widgets (dash_* tools)
   max_payload_chars: 16000
 
