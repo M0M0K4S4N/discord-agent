@@ -210,7 +210,7 @@ class Plugin(BasePlugin):
                            handler=self._run)]   # handler(args, session) -> str
     def setup(self): ...      # once after load; raising fails the load
     def teardown(self): ...   # on unload/reload/shutdown — stop what you started
-    def tasks(self): ...      # async loops, started after READY, cancelled on unload
+    def tasks(self): ...      # async loops ([self._watch] or [self._watch()]), started after READY
     def on_message(self, author, text): ...  # observer for messages the bot answers
 ```
 
