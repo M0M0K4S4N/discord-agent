@@ -1079,6 +1079,14 @@ document.getElementById('bellbtn').onclick = () => {
 };
 document.getElementById('nread').onclick = markRead;
 document.getElementById('nclear').onclick = clearNotes;
+// Clicking anywhere outside the alert panel dismisses it (the bell keeps its toggle:
+// the handler above must still be able to open it, so clicks on the button are ignored).
+document.addEventListener('click', e => {
+  const panel = document.getElementById('panel'), bell = document.getElementById('bellbtn');
+  if (!panel.classList.contains('open')) return;
+  if (panel.contains(e.target) || bell.contains(e.target)) return;
+  panel.classList.remove('open');
+});
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.getElementById('panel').classList.remove('open');
   if (e.key === 'r' && (e.metaKey || e.ctrlKey)) location.reload();

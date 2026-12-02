@@ -295,6 +295,15 @@ def test_page_renders_widgets_from_the_store(dash):
     asyncio.run(drive())
 
 
+
+
+def test_page_dismisses_the_panel_on_outside_click(tmp_path):
+    from bot.dashboard import PAGE
+    assert "document.addEventListener('click'" in PAGE
+    assert "panel.contains(e.target)" in PAGE       # clicks inside keep it open
+    assert "bell.contains(e.target)" in PAGE        # clicks on the bell still toggle
+
+
 # ---------- notification read state ----------
 
 def test_mark_read_and_unread_count(store):
