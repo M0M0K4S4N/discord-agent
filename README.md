@@ -161,20 +161,35 @@ catchup:
   max_per_channel: 50  # oldest first; the rest wait for the next catch-up
 ```
 
-## Reminders
+## Reminders & schedules
 
-The model can schedule reminders through chat: "remind me in 20 minutes",
-"ping me tomorrow 9am", "ตื่นนอน 7 โมง". Three tools are exposed — `remind`,
-`remind_list`, `remind_cancel` — and a bundled skill (`skills/reminders/`)
+The model can schedule things through chat: "remind me in 20 minutes", "ping me
+tomorrow 9am", "every weekday at 8 brief me on the repo". Three tools are exposed —
+`remind`, `remind_list`, `remind_cancel` — and a bundled skill (`skills/reminders/`)
 teaches the model how to turn conversational time into precise ISO datetimes.
 
-- Reminders are stored in `state/reminders.db` (SQLite) and **survive restarts**;
-  anything that came due while the bot was offline fires right after boot with
-  a `(late)` prefix.
-- They fire in the channel where they were created, rendered with
-  `fire_template` (`{mention}` = `<@user>` of whoever asked, or empty).
+One store (`state/reminders.db`) holds every scheduled item. Two independent axes:
+
+| axis | values | meaning |
+| --- | --- | --- |
+| `kind` | `once` / `daily` / `weekly` / `interval` | when it runs |
+| `action` | `say` / `agent` | what happens when it runs |
+
+- `once` needs a `due` timestamp. `daily`/`weekly` take `rule.at` (`HH:MM` in the
+  configured tz); `weekly` also takes `rule.days` (`0`=Mon … `6`=Sun);
+  `interval` takes `rule.every_min`.
+- `action="say"` posts text to the channel, rendered with `fire_template`
+  (`{mention}` = `<@user>` of whoever asked, or empty). `action="agent"` instead
+  runs **one full agent turn** with the stored text as the prompt and posts the
+  answer — "every Monday 9am summarize my open issues" is a scheduled agent job,
+  not a canned message.
+- Items are stored in SQLite and **survive restarts**. A one-shot that came due
+  while the bot was offline fires right after boot with a `(late)` prefix;
+  recurring items never replay a backlog — the next occurrence is always
+  computed strictly in the future.
 - A cap (`max_pending`) bounds the store; when it is full `remind` fails and
   the model is told to cancel one first.
+- Every item is visible and cancellable in the dashboard (see **Schedules** below).
 
 ```yaml
 reminders:
@@ -303,6 +318,10 @@ renders it, so an injected string can only ever become text:
 | `list` | `{items: [{title, meta?, badge?}]}` — checklist / feed |
 | `progress` | `{items: [{label, value, max}]}` |
 | `markdown` | `{text}` — headings, bullets, inline code |
+| `gauge` | `{value, max, unit?, label?}` — SVG ring, 3/4 arc |
+| `heatmap` | `{values: [numbers], cols?, labels?}` — level-coloured grid |
+| `timeline` | `{items: [{time, title, note?}]}` — event rail |
+| `code` | `{text, lang?}` — wrapped monospace block |
 
 Tools: `dash_put(key, type, title?, payload?, subtitle?, w?, accent?, live?, place?)` (upsert —
 the same key refreshes a card in place), `dash_widgets()`, `dash_get(key)`, `dash_place(key,
@@ -310,6 +329,29 @@ placed)`, `dash_preview(key)`, `dash_delete(key)`, `dash_notify(title, body?, le
 accepts `w` (1-12 grid columns) and `accent` (`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid
 types and payloads come back as an error string naming the valid options, so the model can fix
 itself in the same turn.
+
+### Schedules
+
+The dashboard has a first-class view of `state/reminders.db` — the same rows the
+`remind` tool writes — so nothing on a timer is invisible or unstoppable from the
+UI. The `⏱ schedules` button lists every item with its rule, action, channel,
+`next` (relative, e.g. `in 3h`), how many times it fired, and **pause / resume**
+plus **cancel** buttons. `+ new` opens a form (what · say-or-agent · once / daily /
+weekly / every N min · channel id) that POSTs to the same API the tools use, so a
+schedule added from the browser and one added from chat are the same object.
+
+| endpoint | body |
+| --- | --- |
+| `GET /api/dash/schedules` | — |
+| `POST /api/dash/schedule/add` | `{text, channel_id, kind, due?, rule?, action?}` |
+| `POST /api/dash/schedule/toggle` | `{id, enabled}` |
+| `POST /api/dash/schedule/cancel` | `{id}` |
+
+`/api/dash/state` carries `schedules` and `schedules_max` (0 when reminders are
+disabled, and `add` answers 400 with "reminders are disabled"). Every mutation is
+broadcast over the WebSocket as a `schedules` event, so multiple open dashboards
+stay in sync without polling. Fields: `id`, `channel_id`, `text`, `due` (unix),
+`kind`, `rule`, `action`, `enabled`, `fires`, `last_fired`.
 
 ### Widget library
 
@@ -376,7 +418,8 @@ Endpoints (all under the same `webui.token` auth as the admin page, WebSocket vi
 `?token=`): `GET /dash`, `GET /dash/app.css`, `GET /dash/app.js`, `GET /api/dash/state`, `GET /api/dash/ws`,
 `POST /api/dash/widget`, `POST /api/dash/place`, `POST /api/dash/size`,
 `POST /api/dash/delete`, `POST /api/dash/clear`, `POST /api/dash/notify`,
-`POST /api/dash/notes/read`, `POST /api/dash/notes/clear`. The store is `state/dashboard.db` (SQLite, WAL-free, single
+`POST /api/dash/notes/read`, `POST /api/dash/notes/clear`,
+`GET /api/dash/schedules`, `POST /api/dash/schedule/add|toggle|cancel`. The store is `state/dashboard.db` (SQLite, WAL-free, single
 connection in-process) — back it up with the rest of `state/`.
 
 ## Images
@@ -441,5 +484,8 @@ vision payloads (base64 parts, size/count caps, non-image notes),
 reply-to context prefixes, stats counters,
 agent loop (tool calls, history trim, iteration cap),
 tool dispatch (file jail, admin gate), sqlite stats/reminders stores with legacy
-json migration, plugin lifecycle (load/reload/teardown, approval gate, caps,
+json migration, schedule recurrence (daily/weekly/interval in a fixed timezone,
+reschedule-after-fire, no backlog replay, agent-action dispatch, pause/resume),
+dashboard (widget validation, new widget types, schedule API + WS fan-out),
+plugin lifecycle (load/reload/teardown, approval gate, caps,
 failure isolation), and a real MCP stdio round-trip (spawn → list → call → reload → call).
