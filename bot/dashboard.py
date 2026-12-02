@@ -234,7 +234,8 @@ def _normalize_payload(kind: str, payload: Any) -> dict:
         cols = int(payload.get("cols") or 7)
         if not 2 <= cols <= 14:
             raise ValueError("payload.cols must be between 2 and 14")
-        labels = payload.get("labels") if isinstance(payload.get("labels"), list) else []
+        raw_labels = payload.get("labels")
+        labels: list = raw_labels if isinstance(raw_labels, list) else []
         return {"values": cells, "cols": cols,
                 "labels": [_clip(x, 8) for x in labels[:cols]]}
 
