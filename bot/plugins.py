@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import inspect
 import logging
 import re
 import shutil
@@ -330,10 +331,19 @@ class PluginManager:
             self._start_tasks(lp)
 
     def _start_tasks(self, lp: LoadedPlugin) -> None:
-        for fn in lp.instance.tasks() or []:
+        for item in lp.instance.tasks() or []:
             try:
+                # Accept a callable that makes the coroutine (preferred) or an
+                # already-created coroutine: `return [self._watch()]` is the shape
+                # agent-written plugins keep producing, and refusing it only turns
+                # a working plugin into a silent no-op.
+                coro = item if inspect.iscoroutine(item) else item()
+                if not inspect.iscoroutine(coro):
+                    raise TypeError(
+                        "tasks() must return async callables or coroutines, "
+                        f"got {type(coro).__name__} from {item!r}")
                 task = asyncio.get_running_loop().create_task(
-                    fn(), name=f"plugin:{lp.name}")
+                    coro, name=f"plugin:{lp.name}")
                 lp.tasks.append(task)
             except Exception:  # noqa: BLE001
                 log.exception("starting task of plugin '%s' failed", lp.name)
