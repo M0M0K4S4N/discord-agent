@@ -351,8 +351,29 @@ across polls and reloads instead of being resurrected by the next `/api/dash/sta
 stay readable (dimmed, "seen") until **clear** deletes them. The panel closes on `Esc`, on
 the bell again, or on any click outside it.
 
+The page itself is static markup plus a stylesheet and a script: `web/dash.html`,
+`web/dash.js` and the compiled `web/dash.css`, served by the bot at `GET /dash`,
+`GET /dash/app.js` and `GET /dash/app.css`. Asset URLs carry the file's mtime as `?v=`,
+so a rebuild is picked up on the next load; `/dash` itself is `no-store`.
+
+### Frontend
+
+Styling is **Tailwind CSS v4** (`web/src.css`), but only at build time — the compiled
+`web/dash.css` is committed, so running the bot never needs node or npm. After editing
+`src.css`, `dash.html` or `dash.js`:
+
+```
+cd web && npm install && npm run build     # tailwindcss -i src.css -o dash.css --minify
+```
+
+`src.css` starts with `@source "./dash.html"` / `@source "./dash.js"` so the class scanner
+sees the markup and the strings inside the script; classes assembled at runtime
+(`` `lg:col-span-${w}` ``) get purged, which is why widget widths come from the literal
+`WSPAN` map in `dash.js`. The neon chrome Tailwind can't express compactly (scanlines,
+glitch title, corner brackets, accent via `currentColor`) lives in `@layer components`.
+
 Endpoints (all under the same `webui.token` auth as the admin page, WebSocket via
-`?token=`): `GET /dash`, `GET /api/dash/state`, `GET /api/dash/ws`,
+`?token=`): `GET /dash`, `GET /dash/app.css`, `GET /dash/app.js`, `GET /api/dash/state`, `GET /api/dash/ws`,
 `POST /api/dash/widget`, `POST /api/dash/place`, `POST /api/dash/size`,
 `POST /api/dash/delete`, `POST /api/dash/clear`, `POST /api/dash/notify`,
 `POST /api/dash/notes/read`, `POST /api/dash/notes/clear`. The store is `state/dashboard.db` (SQLite, WAL-free, single
