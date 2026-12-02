@@ -295,6 +295,73 @@ def test_page_renders_widgets_from_the_store(dash):
     asyncio.run(drive())
 
 
+# ---------- notification read state ----------
+
+def test_mark_read_and_unread_count(store):
+    a = store.notify("done", "build", "success")
+    store.notify("hot", "", "warn")
+    assert store.unread() == 2
+    assert store.mark_read() == 2
+    assert store.unread() == 0
+    assert store.mark_read() == 0                    # idempotent
+    assert store.notifications()[0]["read_at"]       # timestamped, not a bare flag
+    fresh = store.notify("again", "new run")
+    assert store.unread() == 1 and a["read_at"] == "" # new notes start unread
+
+
+def test_unread_survives_reopening_the_store(tmp_path):
+    path = tmp_path / "n.db"
+    s = DashboardStore(path, max_widgets=3, notify_keep=4)
+    s.notify("a"); s.notify("b")
+    s.close()
+    s = DashboardStore(path, max_widgets=3, notify_keep=4)
+    try:
+        assert s.unread() == 2                        # a poll cannot resurrect a read badge...
+        s.mark_read()
+    finally:
+        s.close()
+    s = DashboardStore(path, max_widgets=3, notify_keep=4)
+    try:
+        assert s.unread() == 0                        # ...and a reload neither
+        assert s.clear_notes() == 2 and s.notifications() == []
+    finally:
+        s.close()
+
+
+def test_notes_routes_mark_read_and_clear(dash):
+    async def drive():
+        app = web.Application()
+        register_routes(app, dash)
+        async with TestClient(TestServer(app)) as cli:
+            await dash.notify("one", "body", "info")
+            await dash.notify("two", "", "warn")
+            state = await (await cli.get("/api/dash/state")).json()
+            assert state["unread"] == 2 and len(state["notifications"]) == 2
+
+            r = await (await cli.post("/api/dash/notes/read", json={})).json()
+            assert r == {"ok": True, "read": 2, "unread": 0}
+            state = await (await cli.get("/api/dash/state")).json()
+            assert state["unread"] == 0 and len(state["notifications"]) == 2  # kept readable
+
+            r = await (await cli.post("/api/dash/notes/clear", json={})).json()
+            assert r == {"ok": True, "removed": 2}
+            state = await (await cli.get("/api/dash/state")).json()
+            assert state["notifications"] == [] and state["unread"] == 0
+    asyncio.run(drive())
+
+
+def test_mark_read_broadcasts_to_other_tabs(dash):
+    async def drive():
+        ws = FakeWS()
+        await dash.hub.add(ws)
+        await dash.notify("x")
+        await dash.mark_read()
+        assert ws.sent[-1] == {"type": "notes", "unread": 0}
+        await dash.clear_notes()
+        assert ws.sent[-1] == {"type": "notes", "unread": 0, "cleared": True}
+    asyncio.run(drive())
+
+
 # ---------- live feeds ----------
 
 def test_old_database_gains_the_live_column(tmp_path):

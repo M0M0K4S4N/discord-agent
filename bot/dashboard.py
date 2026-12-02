@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     level TEXT NOT NULL DEFAULT 'info',
     title TEXT NOT NULL,
     body TEXT NOT NULL DEFAULT '',
+    read_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 """
@@ -268,6 +269,10 @@ class DashboardStore:
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(widgets)")}
         if "live" not in have:
             self.conn.execute("ALTER TABLE widgets ADD COLUMN live TEXT NOT NULL DEFAULT ''")
+        note_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(notifications)")}
+        if "read_at" not in note_cols:
+            self.conn.execute(
+                "ALTER TABLE notifications ADD COLUMN read_at TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         self.conn.close()
@@ -348,12 +353,29 @@ class DashboardStore:
             (max(1, self.notify_keep),))
         self.conn.commit()
         return {"id": cur.lastrowid, "level": lvl, "title": _clip(title, 120),
-                "body": _clip(body, 400), "created_at": ts}
+                "body": _clip(body, 400), "read_at": "", "created_at": ts}
 
     def notifications(self, limit: int = 20) -> list[dict]:
         rows = self.conn.execute(
             "SELECT * FROM notifications ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
         return [dict(r) for r in rows]
+
+    def unread(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM notifications WHERE read_at = ''").fetchone()
+        return int(row[0] if row else 0)
+
+    def mark_read(self) -> int:
+        """Mark every unread notification as seen; returns how many changed."""
+        cur = self.conn.execute(
+            "UPDATE notifications SET read_at = ? WHERE read_at = ''", (_now(),))
+        self.conn.commit()
+        return cur.rowcount
+
+    def clear_notes(self) -> int:
+        cur = self.conn.execute("DELETE FROM notifications")
+        self.conn.commit()
+        return cur.rowcount
 
 
 class DashboardHub:
@@ -471,10 +493,23 @@ class Dashboard:
         return {
             "widgets": self.store.widgets(),
             "notifications": self.store.notifications(notify_limit),
+            "unread": self.store.unread(),
             "live_refresh_s": int(getattr(self.cfg, "live_refresh_s", 15) or 15),
             "max_widgets": int(getattr(self.cfg, "max_widgets", 40) or 40),
             "live_feeds": self.feed_names(),
         }
+
+    async def mark_read(self) -> int:
+        """Opening the alerts panel acknowledges everything server-side, so a poll
+        or a page reload cannot resurrect the badge."""
+        n = self.store.mark_read()
+        await self.hub.broadcast({"type": "notes", "unread": 0})
+        return n
+
+    async def clear_notes(self) -> int:
+        n = self.store.clear_notes()
+        await self.hub.broadcast({"type": "notes", "unread": 0, "cleared": True})
+        return n
 
     async def save(self, data: dict) -> dict:
         live = str((data or {}).get("live") or "").strip().lower()
@@ -631,6 +666,12 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
             return web.json_response({"error": str(e)}, status=400)
         return web.json_response({"ok": True, "notification": note})
 
+    async def read_notes(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "read": await dash.mark_read(), "unread": 0})
+
+    async def clear_notes(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "removed": await dash.clear_notes()})
+
     app.router.add_get("/dash", page)
     app.router.add_get("/api/dash/state", state)
     app.router.add_get("/api/dash/ws", ws_handler)
@@ -638,6 +679,8 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
     app.router.add_post("/api/dash/delete", delete_widget)
     app.router.add_post("/api/dash/clear", clear_widgets)
     app.router.add_post("/api/dash/notify", notify)
+    app.router.add_post("/api/dash/notes/read", read_notes)
+    app.router.add_post("/api/dash/notes/clear", clear_notes)
 
 
 PAGE = r"""<!doctype html>
@@ -773,6 +816,13 @@ aside .nt.success{border-color:var(--lime)} aside .nt.warn{border-color:var(--am
 aside .nt.error{border-color:var(--red)}
 aside .nt .t{font-size:12px;color:#fff} aside .nt .b{font-size:11px;color:var(--muted);margin-top:2px}
 aside .nt .ts{font-size:9px;color:#40507a;margin-top:3px;letter-spacing:.5px}
+aside .nt.read{opacity:.45}
+aside .nt.read .t{color:#9fb0d0}
+#nact{float:right;display:none;gap:6px}
+#nact.on{display:inline-flex}
+#nact button{background:none;border:1px solid #2a3a5c;color:#7d8fb5;font:inherit;
+  font-size:9px;letter-spacing:.8px;padding:2px 6px;cursor:pointer;border-radius:2px}
+#nact button:hover{border-color:var(--cyan);color:var(--cyan)}
 #toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:9px;
   z-index:80;width:min(360px,calc(100vw - 36px))}
 .toast{background:rgba(6,10,18,.98);border:1px solid var(--cyan);border-radius:5px;padding:11px 13px;
@@ -803,7 +853,9 @@ footer{margin-top:26px;font-size:10px;color:#3f4d6b;letter-spacing:1.5px;text-tr
 </header>
 <div id="grid"></div>
 <footer id="foot">—</footer>
-<aside id="panel"><h3>// notifications</h3><div id="nlist"></div></aside>
+<aside id="panel"><h3>// notifications <span id="nact">
+  <button id="nread">mark read</button><button id="nclear">clear</button></span></h3>
+  <div id="nlist"></div></aside>
 <div id="toasts"></div>
 <script>
 let TOKEN = (() => {
@@ -813,7 +865,7 @@ let TOKEN = (() => {
   return fromUrl || saved;
 })();
 const REFRESH_S = __REFRESH_S__;
-let widgets = new Map(), notes = [], seen = new Set(), ws = null, retry = 0;
+let widgets = new Map(), notes = [], unread = 0, ws = null, retry = 0;
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -927,13 +979,25 @@ function render(){
 
 function renderNotes(){
   const n = document.getElementById('belln'), list = document.getElementById('nlist');
-  const unread = notes.length;
   n.textContent = unread; n.classList.toggle('on', unread > 0);
+  document.getElementById('nact').classList.toggle('on', notes.length > 0);
   list.innerHTML = notes.length ? notes.map(x=>
-    `<div class="nt ${esc(x.level)}"><div class="t">${esc(x.title)}</div>`
+    `<div class="nt ${esc(x.level)}${x.read_at?' read':''}"><div class="t">${esc(x.title)}</div>`
     + (x.body?`<div class="b">${esc(x.body)}</div>`:'')
-    + `<div class="ts">${esc(hhmm(x.created_at))}</div></div>`).join('')
+    + `<div class="ts">${esc(hhmm(x.created_at))}${x.read_at?' · seen':''}</div></div>`).join('')
     : '<div class="b" style="color:#4d5c7d">no notifications yet</div>';
+}
+
+async function markRead(){
+  const dirty = unread > 0 || notes.some(x=>!x.read_at);
+  unread = 0; notes.forEach(x=>x.read_at = x.read_at || new Date().toISOString());
+  renderNotes();
+  if (dirty){ try { await api('/api/dash/notes/read', {method:'POST', body:'{}'}); } catch(e){} }
+}
+
+async function clearNotes(){
+  notes = []; unread = 0; renderNotes();
+  try { await api('/api/dash/notes/clear', {method:'POST', body:'{}'}); } catch(e){}
 }
 
 function toast(x){
@@ -948,13 +1012,15 @@ function toast(x){
 function pushNote(x, withToast){
   notes.unshift(x);
   notes = notes.slice(0, 50);
-  renderNotes();
+  const open = document.getElementById('panel').classList.contains('open');
+  if (open) markRead(); else { unread++; renderNotes(); }
   if (withToast) toast(x);
 }
 
 function applyState(s){
   widgets = new Map((s.widgets||[]).map(w=>[w.key, w]));
   notes = (s.notifications||[]).slice();
+  unread = (s.unread !== undefined) ? s.unread : notes.filter(x=>!x.read_at).length;
   render(); renderNotes();
   document.getElementById('foot').textContent =
     `// ${new Date().toLocaleTimeString()} · ${widgets.size} widgets · ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
@@ -986,6 +1052,11 @@ function connect(){
     else if (m.type === 'widget') upsert(m.widget);
     else if (m.type === 'remove'){ widgets.delete(m.key); render(); }
     else if (m.type === 'notify') pushNote(m.notification, true);
+    else if (m.type === 'notes'){
+      if (m.cleared) notes = [];
+      else notes.forEach(x=>x.read_at = x.read_at || new Date().toISOString());
+      unread = m.unread || 0; renderNotes();
+    }
   };
   ws.onclose = () => { ws.__closed = true; setLive(false, 'reconnecting'); retry++;
     setTimeout(connect, Math.min(15000, 700 * retry)); };
@@ -1002,9 +1073,12 @@ async function poll(){
 }
 
 document.getElementById('bellbtn').onclick = () => {
-  document.getElementById('panel').classList.toggle('open');
-  notes = []; renderNotes();     // opening the panel clears the unread badge
+  const panel = document.getElementById('panel');
+  panel.classList.toggle('open');
+  if (panel.classList.contains('open')) markRead();  // seen persists server-side
 };
+document.getElementById('nread').onclick = markRead;
+document.getElementById('nclear').onclick = clearNotes;
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.getElementById('panel').classList.remove('open');
   if (e.key === 'r' && (e.metaKey || e.ctrlKey)) location.reload();
