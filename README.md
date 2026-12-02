@@ -462,6 +462,26 @@ The Discord command descriptions pick up the `(admin)` marker when the list chan
 - `/reload` — re-read config.yaml, skills and MCP servers
 - `/plugins <list|reload|approve> [name]` — manage plugins
 
+## Endpoint quirks: tool calls in the text
+
+Some models (DeepSeek family especially, usually behind an OpenAI-compatible proxy that
+does not re-encode their tool template) occasionally put the call in the message *content*
+instead of `tool_calls`:
+
+```
+<｜｜DSML｜｜ tool_calls>
+<｜｜DSML｜｜ invoke name="redmine_status">
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>
+```
+
+The loop no longer treats that as a final answer. `bot/tooltext.py` extracts the invoke
+blocks (names are checked against the registry, so an invented tool is never executed),
+executes them as real tool calls and keeps the surrounding prose; if the markup names no
+known tool the turn gets one system nudge and then falls through to a plain reply. Markup
+is stripped from every message that leaves the agent, so a raw tag can never reach Discord.
+Qwen-style `<tool_call>{"name": …}</tool_call>` blocks are recovered the same way.
+
 ## Security notes
 
 - Set `discord.allow_users` to lock the bot to specific people; `allow_guilds` limits servers.
@@ -482,7 +502,8 @@ memory (tools round-trip, prompt injection, truncation, disable),
 sessions (disk round-trip, restore, reset, disable),
 vision payloads (base64 parts, size/count caps, non-image notes),
 reply-to context prefixes, stats counters,
-agent loop (tool calls, history trim, iteration cap),
+agent loop (tool calls, history trim, iteration cap, text-emitted tool calls
+recovered and unknown-tool markup never leaked),
 tool dispatch (file jail, admin gate), sqlite stats/reminders stores with legacy
 json migration, schedule recurrence (daily/weekly/interval in a fixed timezone,
 reschedule-after-fire, no backlog replay, agent-action dispatch, pause/resume),
