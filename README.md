@@ -304,11 +304,28 @@ renders it, so an injected string can only ever become text:
 | `progress` | `{items: [{label, value, max}]}` |
 | `markdown` | `{text}` — headings, bullets, inline code |
 
-Tools: `dash_put(key, type, title?, payload?, subtitle?, w?, accent?, live?)` (upsert — the same
-key refreshes a card in place), `dash_widgets()`, `dash_delete(key)`, `dash_notify(title, body?,
-level?)`. Each accepts `w` (1-12 grid columns) and `accent`
-(`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid types and payloads come back as an error
-string naming the valid options, so the model can fix itself in the same turn.
+Tools: `dash_put(key, type, title?, payload?, subtitle?, w?, accent?, live?, place?)` (upsert —
+the same key refreshes a card in place), `dash_widgets()`, `dash_get(key)`, `dash_place(key,
+placed)`, `dash_preview(key)`, `dash_delete(key)`, `dash_notify(title, body?, level?)`. Each
+accepts `w` (1-12 grid columns) and `accent` (`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid
+types and payloads come back as an error string naming the valid options, so the model can fix
+itself in the same turn.
+
+### Widget library
+
+Building a widget no longer paints it on the grid: `dash_put` returns it with `placed=false`
+(it lives in the **widget library**), and the user decides what the dashboard shows. The library
+button in the header lists every widget with its key, a width slider (1-12) and **show / hide**;
+the grid only renders widgets with `placed=1`. `place=true` on `dash_put` skips the wait, and
+`dash_place(key, placed)` moves an existing card on or off the grid without touching its
+definition. Widgets created before the library existed keep `placed=1`, so an upgrade does not
+empty anyone's dashboard.
+
+Every card carries the key the user can quote back ("fix the `cpu-load` widget"), and
+`dash_get(key)` returns the full definition — type, title, payload, width, accent, feed — so an
+edit starts from what is actually stored instead of a guess. `dash_preview(key)` returns
+`/dash?preview=<key>`: the card alone, full width, still updating over the WebSocket, for
+eyeballing before it goes on the wall.
 
 A widget payload is static unless the card names a **live feed** — `dash_put(..., live="resources")`
 leaves `payload` out entirely:
@@ -336,8 +353,9 @@ the bell again, or on any click outside it.
 
 Endpoints (all under the same `webui.token` auth as the admin page, WebSocket via
 `?token=`): `GET /dash`, `GET /api/dash/state`, `GET /api/dash/ws`,
-`POST /api/dash/widget`, `POST /api/dash/delete`, `POST /api/dash/clear`,
-`POST /api/dash/notify`, `POST /api/dash/notes/read`, `POST /api/dash/notes/clear`. The store is `state/dashboard.db` (SQLite, WAL-free, single
+`POST /api/dash/widget`, `POST /api/dash/place`, `POST /api/dash/size`,
+`POST /api/dash/delete`, `POST /api/dash/clear`, `POST /api/dash/notify`,
+`POST /api/dash/notes/read`, `POST /api/dash/notes/clear`. The store is `state/dashboard.db` (SQLite, WAL-free, single
 connection in-process) — back it up with the rest of `state/`.
 
 ## Images
