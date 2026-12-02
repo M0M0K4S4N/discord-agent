@@ -7,7 +7,9 @@ SQLite, every change is broadcast over a WebSocket so open browsers update
 without polling, and ``dash_notify`` pushes toast notifications.
 
 No new dependencies: sqlite3 from the stdlib, the WebSocket support that already
-ships inside aiohttp (a discord.py dependency), and inline CSS/JS.
+ships inside aiohttp (a discord.py dependency), and a static page styled with
+Tailwind (compiled to web/dash.css at build time, committed — nothing to install
+at runtime).
 """
 
 from __future__ import annotations
@@ -702,11 +704,28 @@ async def _dash_notify(ctx, title: str, body: str = "", level: str = "info") -> 
 # ---------- HTTP routes ----------
 
 def register_routes(app: web.Application, dash: Dashboard) -> None:
+    def _refresh_s() -> int:
+        return int(getattr(dash.cfg, "live_refresh_s", 15) or 15)
+
     async def page(request: web.Request) -> web.Response:
-        token = request.query.get("token", "")
-        html = PAGE.replace("__REFRESH_S__", str(int(getattr(dash.cfg, "live_refresh_s", 15) or 15)))
-        html = html.replace("__TOKEN__", json.dumps(token))
+        # Assets are cache-busted by mtime, the page itself never is: a stale
+        # dashboard hides the very changes the user is looking for.
+        html = (PAGE.replace("__CSS_V__", _stamp("dash.css"))
+                    .replace("__JS_V__", _stamp("dash.js")))
         return web.Response(text=html, content_type="text/html",
+                            headers={"Cache-Control": "no-store"})
+
+    async def app_css(request: web.Request) -> web.StreamResponse:
+        # The compiled Tailwind build: immutable for a given ?v=, so let it cache.
+        return web.FileResponse(WEB_DIR / "dash.css",
+                                headers={"Cache-Control": "public, max-age=3600"})
+
+    async def app_js(request: web.Request) -> web.Response:
+        # The token rides in the URL once (/?token=...), so the script is rendered
+        # per request instead of being served as a plain file.
+        js = (JS_SRC.replace("__TOKEN__", json.dumps(request.query.get("token", "")))
+                    .replace("__REFRESH_S__", str(_refresh_s())))
+        return web.Response(text=js, content_type="text/javascript",
                             headers={"Cache-Control": "no-store"})
 
     async def state(request: web.Request) -> web.Response:
@@ -813,6 +832,8 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
         return web.json_response({"ok": True, "removed": await dash.clear_notes()})
 
     app.router.add_get("/dash", page)
+    app.router.add_get("/dash/app.css", app_css)
+    app.router.add_get("/dash/app.js", app_js)
     app.router.add_get("/api/dash/state", state)
     app.router.add_get("/api/dash/ws", ws_handler)
     app.router.add_post("/api/dash/widget", save_widget)
@@ -825,559 +846,25 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
     app.router.add_post("/api/dash/notes/clear", clear_notes)
 
 
-PAGE = r"""<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AGENT // DASHBOARD</title>
-<style>
-:root{
-  --bg:#04060c; --panel:#080d18; --panel2:#0b1220; --line:#152238;
-  --text:#d7e6ff; --muted:#6d80a3;
-  --cyan:#22e6ff; --magenta:#ff2bd6; --lime:#8bff5a; --amber:#ffc247; --violet:#a97bff;
-  --red:#ff4d6d;
-}
-*{box-sizing:border-box}
-html,body{margin:0;padding:0;background:var(--bg);color:var(--text);min-height:100%}
-body{
-  font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
-  background-image:
-    radial-gradient(1200px 600px at 15% -10%,rgba(34,230,255,.10),transparent 60%),
-    radial-gradient(900px 500px at 95% 0%,rgba(255,43,214,.10),transparent 55%),
-    linear-gradient(rgba(34,230,255,.045) 1px,transparent 1px),
-    linear-gradient(90deg,rgba(34,230,255,.045) 1px,transparent 1px);
-  background-size:auto,auto,44px 44px,44px 44px;
-  background-attachment:fixed;
-  padding:0 22px 40px;
-}
-body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:60;
-  background:repeating-linear-gradient(0deg,rgba(0,0,0,.24) 0 1px,transparent 1px 3px);
-  opacity:.35;mix-blend-mode:overlay}
-a{color:var(--cyan);text-decoration:none}
-header{display:flex;align-items:center;gap:16px;flex-wrap:wrap;
-  padding:22px 0 16px;border-bottom:1px solid var(--line)}
-h1{margin:0;font-size:20px;letter-spacing:4px;text-transform:uppercase;position:relative;
-  color:#eaf6ff;text-shadow:0 0 18px rgba(34,230,255,.55)}
-h1 span{color:var(--magenta);text-shadow:0 0 18px rgba(255,43,214,.6)}
-h1::before,h1::after{content:attr(data-t);position:absolute;left:0;top:0;opacity:.6;
-  clip-path:inset(0 0 55% 0)}
-h1::before{color:var(--cyan);transform:translateX(2px);animation:gl1 6s infinite steps(2)}
-h1::after{color:var(--magenta);clip-path:inset(52% 0 0 0);transform:translateX(-2px);
-  animation:gl2 7s infinite steps(2)}
-@keyframes gl1{0%,92%,100%{opacity:0}93%{opacity:.7;transform:translateX(-3px)}96%{opacity:.4;transform:translateX(3px)}}
-@keyframes gl2{0%,88%,100%{opacity:0}89%{opacity:.6;transform:translateX(3px)}94%{opacity:.5;transform:translateX(-3px)}}
-.spacer{flex:1}
-.chip{display:flex;align-items:center;gap:8px;font-size:11px;letter-spacing:1.5px;
-  color:var(--muted);border:1px solid var(--line);background:rgba(8,13,24,.7);
-  padding:7px 11px;border-radius:4px;text-transform:uppercase}
-.chip b{color:var(--text);font-weight:600}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--lime);
-  box-shadow:0 0 10px var(--lime);animation:pulse 1.8s infinite}
-.dot.off{background:var(--red);box-shadow:0 0 10px var(--red);animation:none}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
-button{font:inherit;font-size:11px;letter-spacing:1.5px;text-transform:uppercase;
-  background:transparent;color:var(--text);border:1px solid var(--line);
-  padding:7px 12px;border-radius:4px;cursor:pointer;transition:.15s}
-button:hover{border-color:var(--cyan);color:var(--cyan);box-shadow:0 0 14px rgba(34,230,255,.25)}
-.bell{position:relative}
-.bell .n{position:absolute;top:-6px;right:-6px;min-width:17px;height:17px;border-radius:9px;
-  background:var(--magenta);color:#08000a;font-size:10px;display:none;
-  align-items:center;justify-content:center;padding:0 4px;box-shadow:0 0 12px var(--magenta)}
-.bell .n.on{display:flex}
-#grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px;margin-top:20px;
-  grid-auto-flow:row dense}
-.card{grid-column:span var(--w,4);position:relative;background:linear-gradient(160deg,rgba(11,18,32,.96),rgba(6,10,18,.96));
-  border:1px solid var(--line);border-radius:6px;padding:15px 16px 17px;overflow:hidden;
-  transition:border-color .2s,box-shadow .2s,transform .2s}
-.card:hover{transform:translateY(-2px);box-shadow:0 12px 34px rgba(0,0,0,.55)}
-.card::before,.card::after{content:"";position:absolute;width:12px;height:12px;border:1px solid currentColor;opacity:.55}
-.card::before{top:6px;left:6px;border-right:0;border-bottom:0}
-.card::after{bottom:6px;right:6px;border-left:0;border-top:0}
-.card.cyan{color:var(--cyan)} .card.magenta{color:var(--magenta)}
-.card.lime{color:var(--lime)} .card.amber{color:var(--amber)} .card.violet{color:var(--violet)}
-.card .lv{display:inline-block;width:6px;height:6px;margin-left:8px;border-radius:50%;
-  background:currentColor;box-shadow:0 0 8px currentColor;animation:pulse 2s infinite;
-  vertical-align:middle}
-.card.flash{animation:flash .8s ease-out}
-@keyframes flash{0%{box-shadow:inset 0 0 0 1px currentColor,0 0 22px -6px currentColor}
-  100%{box-shadow:none}}
-.card:hover{border-color:currentColor}
-.card .bar{position:absolute;left:0;top:0;bottom:0;width:2px;background:currentColor;
-  box-shadow:0 0 16px currentColor}
-.card h2{margin:0 0 2px;font-size:12px;letter-spacing:2px;text-transform:uppercase;color:currentColor}
-.card .sub{font-size:10.5px;color:var(--muted);letter-spacing:.6px;margin-bottom:12px;min-height:13px}
-.card .body{color:var(--text);font-size:12.5px}
-.card .badge-time{position:absolute;right:12px;top:12px;font-size:9.5px;color:var(--muted);letter-spacing:.5px}
-.metric{font-size:38px;line-height:1;letter-spacing:-1px;color:#fff;
-  text-shadow:0 0 22px currentColor;font-weight:600}
-.metric .u{font-size:15px;color:var(--muted);margin-left:4px;letter-spacing:0}
-.delta{font-size:11.5px;margin-top:8px;letter-spacing:1px}
-.delta.up{color:var(--lime)} .delta.down{color:var(--red)}
-.stats{display:grid;grid-template-columns:1fr 1fr;gap:9px 14px}
-.stats .it{border-left:2px solid currentColor;padding-left:8px}
-.stats .l{font-size:9.5px;color:var(--muted);letter-spacing:1.2px;text-transform:uppercase}
-.stats .v{font-size:16px;color:#fff}
-.bars{display:flex;align-items:flex-end;gap:8px;height:96px;margin-top:4px}
-.bars .b{flex:1;display:flex;flex-direction:column;justify-content:flex-end;gap:5px;height:100%}
-.bars .fill{background:currentColor;opacity:.85;border-radius:2px 2px 0 0;
-  box-shadow:0 0 12px currentColor;min-height:2px;transition:height .45s}
-.bars .bl{font-size:9px;color:var(--muted);text-align:center;letter-spacing:.5px}
-.bars .bv{font-size:9px;color:var(--text);text-align:center}
-table{width:100%;border-collapse:collapse;font-size:11.5px}
-th{text-align:left;color:var(--muted);font-weight:500;font-size:9.5px;letter-spacing:1.2px;
-  text-transform:uppercase;padding:4px 6px;border-bottom:1px solid var(--line)}
-td{padding:5px 6px;border-bottom:1px solid rgba(21,34,56,.55)}
-tr:last-child td{border-bottom:0}
-ul.li{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px}
-ul.li li{display:flex;gap:8px;align-items:baseline;font-size:12px}
-ul.li .t{flex:1}
-ul.li .m{color:var(--muted);font-size:10px;letter-spacing:.5px}
-ul.li .bg{font-size:9px;padding:1px 6px;border-radius:9px;border:1px solid currentColor}
-.prog{margin-bottom:9px}
-.prog .lab{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);
-  letter-spacing:1px;margin-bottom:4px}
-.prog .lab b{color:var(--text);font-weight:500}
-.prog .track{height:6px;background:rgba(21,34,56,.9);border-radius:3px;overflow:hidden}
-.prog .fill{height:100%;background:currentColor;box-shadow:0 0 12px currentColor;
-  transition:width .5s}
-.md{font-size:12px;line-height:1.6;color:#c8d8f0}
-.md h1,.md h2,.md h3{font-size:13px;letter-spacing:1px;color:currentColor;margin:0 0 6px}
-.md p{margin:0 0 6px} .md code{color:var(--amber)}
-.md ul{margin:0;padding-left:16px}
-svg.spark{width:100%;height:96px;display:block;overflow:visible}
-#empty{grid-column:span 12;text-align:center;padding:60px 20px;color:var(--muted);
-  border:1px dashed var(--line);border-radius:6px;font-size:12px;letter-spacing:1.5px}
-#empty b{display:block;color:var(--text);font-size:13px;margin-bottom:8px;letter-spacing:2px}
-aside{position:fixed;right:18px;top:18px;width:330px;max-height:70vh;overflow:auto;
-  background:rgba(6,10,18,.97);border:1px solid var(--line);border-radius:6px;padding:14px 15px;
-  box-shadow:0 20px 60px rgba(0,0,0,.7);z-index:70;display:none}
-aside.open{display:block}
-aside h3{margin:0 0 10px;font-size:11px;letter-spacing:2px;text-transform:uppercase;color:var(--cyan)}
-aside .nt{border-left:2px solid var(--cyan);padding:0 0 0 9px;margin-bottom:11px}
-aside .nt.success{border-color:var(--lime)} aside .nt.warn{border-color:var(--amber)}
-aside .nt.error{border-color:var(--red)}
-aside .nt .t{font-size:12px;color:#fff} aside .nt .b{font-size:11px;color:var(--muted);margin-top:2px}
-aside .nt .ts{font-size:9px;color:#40507a;margin-top:3px;letter-spacing:.5px}
-aside .nt.read{opacity:.45}
-aside .nt.read .t{color:#9fb0d0}
-#nact{float:right;display:none;gap:6px}
-#nact.on{display:inline-flex}
-#nact button{background:none;border:1px solid #2a3a5c;color:#7d8fb5;font:inherit;
-  font-size:9px;letter-spacing:.8px;padding:2px 6px;cursor:pointer;border-radius:2px}
-#nact button:hover{border-color:var(--cyan);color:var(--cyan)}
-#lib{width:380px;top:66px;max-height:76vh}
-body.preview #libbtn,body.preview #bellbtn{display:none}
-#lib h3{color:var(--amber)}
-.lr{border:1px solid var(--line);border-radius:4px;padding:9px 10px;margin-bottom:9px;
-  background:rgba(11,18,32,.6)}
-.lr.draft{border-style:dashed}
-.lrt{display:flex;align-items:baseline;gap:8px;margin-bottom:7px}
-.lrt b{font-size:12px;color:#fff;font-weight:600}
-.lrt code{font-size:9.5px;color:var(--muted);letter-spacing:.4px}
-.lrc{display:flex;align-items:center;gap:8px;margin-bottom:7px}
-.lrc .st{font-size:9px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);
-  min-width:74px}
-.lr:not(.draft) .lrc .st{color:var(--lime)}
-.lrc input[type=range]{flex:1;height:3px;accent-color:var(--cyan);cursor:pointer}
-.lrc .wv{font-size:10px;color:var(--cyan);min-width:16px;text-align:right}
-.lrb{display:flex;align-items:center;gap:10px}
-.lrb button{font-size:9px;padding:3px 8px;letter-spacing:1px}
-.lrb a{font-size:9.5px;letter-spacing:.8px;text-transform:uppercase}
-#grid.solo{max-width:960px;margin-left:auto;margin-right:auto}
-#grid.solo .card{grid-column:span 12}
-#pbar{display:none;margin-top:14px;padding:9px 12px;border:1px dashed var(--line);
-  border-radius:5px;font-size:10.5px;letter-spacing:1px;color:var(--muted);
-  text-transform:uppercase}
-#pbar.on{display:block}
-#toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:9px;
-  z-index:80;width:min(360px,calc(100vw - 36px))}
-.toast{background:rgba(6,10,18,.98);border:1px solid var(--cyan);border-radius:5px;padding:11px 13px;
-  box-shadow:0 0 26px rgba(34,230,255,.28);animation:in .25s ease-out}
-.toast.success{border-color:var(--lime);box-shadow:0 0 26px rgba(139,255,90,.25)}
-.toast.warn{border-color:var(--amber);box-shadow:0 0 26px rgba(255,194,71,.25)}
-.toast.error{border-color:var(--red);box-shadow:0 0 26px rgba(255,77,109,.3)}
-.toast .t{font-size:12px;color:#fff;letter-spacing:.6px}
-.toast .b{font-size:11px;color:var(--muted);margin-top:3px;line-height:1.5}
-@keyframes in{from{opacity:0;transform:translateX(24px)}to{opacity:1;transform:none}}
-footer{margin-top:26px;font-size:10px;color:#3f4d6b;letter-spacing:1.5px;text-transform:uppercase}
-@media (max-width:1080px){.card{grid-column:span 6}}
-@media (max-width:700px){
-  body{padding:0 12px 30px}
-  #grid{grid-template-columns:repeat(2,1fr)}
-  .card{grid-column:span 2}
-  aside{left:12px;right:12px;width:auto}
-}
-</style></head>
-<body>
-<header>
-  <h1 data-t="AGENT // DASHBOARD">AGENT <span>//</span> DASHBOARD</h1>
-  <div class="spacer"></div>
-  <div class="chip"><span class="dot" id="live"></span><span id="livetxt">connecting</span></div>
-  <div class="chip">widgets <b id="wcount">0</b></div>
-  <button class="bell" id="libbtn">▤ library <span class="n" id="libn">0</span></button>
-  <button class="bell" id="bellbtn">◈ alerts <span class="n" id="belln">0</span></button>
-  <button onclick="location.href='/'">admin</button>
-</header>
-<div id="pbar"></div>
-<div id="grid"></div>
-<footer id="foot">—</footer>
-<aside id="panel"><h3>// notifications <span id="nact">
-  <button id="nread">mark read</button><button id="nclear">clear</button></span></h3>
-  <div id="nlist"></div></aside>
-<aside id="lib"><h3>// widget library</h3><div id="liblist"></div></aside>
-<div id="toasts"></div>
-<script>
-let TOKEN = (() => {
-  const fromUrl = __TOKEN__;
-  const saved = localStorage.getItem('dash_token') || '';
-  if (fromUrl) localStorage.setItem('dash_token', fromUrl);
-  return fromUrl || saved;
-})();
-const REFRESH_S = __REFRESH_S__;
-let widgets = new Map(), notes = [], unread = 0, ws = null, retry = 0;
+# ---------- static assets ----------
+# The page lives in web/ as plain HTML/CSS/JS so it can be edited (and linted) like
+# any frontend. web/dash.css is the compiled Tailwind build and is committed, which
+# keeps the bot's runtime dependency list at zero — `npm run build` in web/ only
+# matters when the styling changes.
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({
-  '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const hhmm = iso => { try { return new Date(iso).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}); }
-                     catch(e) { return ''; } };
 
-async function api(path, opt, retried){
-  const r = await fetch(path, {...(opt||{}),
-    headers: {'Content-Type':'application/json', ...(TOKEN ? {'X-Auth':TOKEN} : {}),
-              ...((opt||{}).headers||{})}});
-  if (r.status === 401 && !retried){
-    const t = window.prompt('Dashboard token (webui.token):');
-    if (t && t.trim()){
-      TOKEN = t.trim();
-      localStorage.setItem('dash_token', TOKEN);
-      try { if (ws) ws.close(); } catch(e){}
-      return api(path, opt, true);
-    }
-  }
-  return r;
-}
+def _asset(name: str) -> str:
+    return (WEB_DIR / name).read_text(encoding="utf-8")
 
-function md(text){
-  const lines = esc(text).split('\n'); let out = '', list = false;
-  for (const raw of lines){
-    let l = raw;
-    if (/^\s*[-*]\s+/.test(l)) { if(!list){out+='<ul>';list=true;} out += '<li>'+l.replace(/^\s*[-*]\s+/,'')+'</li>'; continue; }
-    if (list){ out += '</ul>'; list = false; }
-    if (/^###\s+/.test(l)) out += '<h3>'+l.replace(/^###\s+/,'')+'</h3>';
-    else if (/^##\s+/.test(l)) out += '<h2>'+l.replace(/^##\s+/,'')+'</h2>';
-    else if (/^#\s+/.test(l)) out += '<h2>'+l.replace(/^#\s+/,'')+'</h2>';
-    else if (l.trim()) out += '<p>'+l+'</p>';
-  }
-  if (list) out += '</ul>';
-  return out.replace(/`([^`]+)`/g,'<code>$1</code>');
-}
 
-function body(w){
-  const p = w.payload || {};
-  switch (w.type){
-    case 'metric':
-      return `<div class="metric">${esc(p.value)}${p.unit?`<span class="u">${esc(p.unit)}</span>`:''}</div>`
-        + (p.delta ? `<div class="delta ${p.trend||''}">${p.trend==='up'?'▲':p.trend==='down'?'▼':'◆'} ${esc(p.delta)}</div>` : '');
-    case 'stats':
-      return `<div class="stats">${(p.items||[]).map(i=>
-        `<div class="it"><div class="l">${esc(i.label)}</div><div class="v">${esc(i.value)}</div>`
-        + (i.hint?`<div class="l">${esc(i.hint)}</div>`:'') + '</div>').join('')}</div>`;
-    case 'bars': {
-      const max = p.max || Math.max(...(p.items||[]).map(i=>i.value), 1);
-      return `<div class="bars">${(p.items||[]).map(i=>{
-        const h = Math.max(2, Math.round(100*i.value/max));
-        return `<div class="b"><div class="bv">${esc(i.value)}</div>`
-          + `<div class="fill" style="height:${h}%"></div>`
-          + `<div class="bl">${esc(i.label)}</div></div>`;}).join('')}</div>`;
-    }
-    case 'line': {
-      const s = p.series || [], W = 300, H = 90, pad = 4;
-      const min = Math.min(...s), max = Math.max(...s), rng = (max-min)||1;
-      const pts = s.map((v,i)=>[pad + i*(W-2*pad)/((s.length-1)||1), H-pad - (v-min)*(H-2*pad)/rng]);
-      const poly = pts.map(([x,y])=>`${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-      const area = `${pad},${H} ` + poly + ` ${W-pad},${H}`;
-      return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-        <defs><linearGradient id="g${esc(w.key)}" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="currentColor" stop-opacity=".45"/>
-          <stop offset="100%" stop-color="currentColor" stop-opacity="0"/>
-        </linearGradient></defs>
-        <polygon points="${area}" fill="url(#g${esc(w.key)})"></polygon>
-        <polyline points="${poly}" fill="none" stroke="currentColor" stroke-width="1.8"
-          style="filter:drop-shadow(0 0 6px currentColor)"></polyline>
-        <circle cx="${pts[pts.length-1][0]}" cy="${pts[pts.length-1][1]}" r="2.6" fill="currentColor"></circle>
-      </svg>`;
-    }
-    case 'table':
-      return `<table><thead><tr>${(p.columns||[]).map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead>
-        <tbody>${(p.rows||[]).map(r=>`<tr>${r.map(c=>`<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
-    case 'list':
-      return `<ul class="li">${(p.items||[]).map(i=>
-        `<li><span class="t">${esc(i.title)}</span>`
-        + (i.meta?`<span class="m">${esc(i.meta)}</span>`:'')
-        + (i.badge?`<span class="bg">${esc(i.badge)}</span>`:'') + '</li>').join('')}</ul>`;
-    case 'progress':
-      return (p.items||[]).map(i=>{
-        const pct = Math.max(0, Math.min(100, 100*i.value/(i.max||100)));
-        return `<div class="prog"><div class="lab"><span>${esc(i.label)}</span>
-          <b>${esc(i.value)} / ${esc(i.max)}</b></div>
-          <div class="track"><div class="fill" style="width:${pct}%"></div></div></div>`;}).join('');
-    case 'markdown':
-      return `<div class="md">${md(p.text||'')}</div>`;
-    default:
-      return `<div class="md">unknown widget type ${esc(w.type)}</div>`;
-  }
-}
+def _stamp(name: str) -> str:
+    """Cache buster: asset mtime, so an edit shows up on the next reload."""
+    try:
+        return str(int((WEB_DIR / name).stat().st_mtime))
+    except OSError:
+        return "0"
 
-const PREVIEW = new URLSearchParams(location.search).get('preview');
-if (PREVIEW) document.body.classList.add('preview');
 
-function cardHTML(w, solo){
-  const ww = solo ? 12 : w.w;
-  return `<div class="card ${esc(w.accent)}" data-key="${esc(w.key)}" data-w="${ww}" style="--w:${ww}">
-      <div class="bar"></div>
-      <div class="badge-time">${hhmm(w.updated_at)}</div>
-      <h2>${esc(w.title)}${w.live?`<i class="lv" title="live feed: ${esc(w.live)}"></i>`:''}</h2>
-      <div class="sub">${esc(w.subtitle||w.key)}</div>
-      <div class="body">${body(w)}</div></div>`;
-}
-
-function render(){
-  const grid = document.getElementById('grid');
-  const all = [...widgets.values()].sort((a,b)=>a.pos-b.pos || a.key.localeCompare(b.key));
-  // A lone widget previewed from the library: same card, full width, still live.
-  const list = PREVIEW ? all.filter(w=>w.key===PREVIEW) : all.filter(w=>w.placed);
-  document.getElementById('wcount').textContent = list.length;
-  grid.classList.toggle('solo', !!PREVIEW);
-  const bar = document.getElementById('pbar');
-  if (PREVIEW){
-    const found = widgets.get(PREVIEW);
-    bar.classList.add('on');
-    bar.innerHTML = found
-      ? `preview · <b style="color:var(--cyan)">${esc(found.key)}</b> · ${esc(found.type)} · w=${found.w}`
-        + ` · updates live — <a href="/dash">back to dashboard</a>`
-      : `preview · <b>${esc(PREVIEW)}</b> · no widget with that key — <a href="/dash">back to dashboard</a>`;
-  }
-  updateFoot();
-  if (!list.length){
-    grid.innerHTML = PREVIEW
-      ? `<div id="empty"><b>// NO SUCH WIDGET</b>nothing with key “${esc(PREVIEW)}” — check dash_widgets</div>`
-      : all.length
-        ? `<div id="empty"><b>// EMPTY GRID</b>${all.length} widget(s) are waiting in the library`
-          + ` — open ▤ library and press show</div>`
-        : `<div id="empty"><b>// NO SIGNAL</b>dashboard is empty — ask the agent to add a widget<br>`
-          + `e.g. “add a metric widget for uptime”</div>`;
-    return;
-  }
-  grid.innerHTML = list.map(w=>cardHTML(w, !!PREVIEW)).join('');
-}
-
-function updateFoot(){
-  const shown = [...widgets.values()].filter(w=>w.placed).length;
-  document.getElementById('foot').textContent =
-    `// ${new Date().toLocaleTimeString()} · ${shown}/${widgets.size} widgets shown · `
-    + `ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
-}
-
-function renderLib(){
-  const all = [...widgets.values()].sort((a,b)=>
-    (a.title||a.key).localeCompare(b.title||b.key));
-  const drafts = all.filter(w=>!w.placed).length;
-  const n = document.getElementById('libn');
-  n.textContent = drafts;
-  n.classList.toggle('on', drafts > 0);
-  document.getElementById('liblist').innerHTML = all.length ? all.map(w=>`
-    <div class="lr${w.placed?'':' draft'}" data-key="${esc(w.key)}">
-      <div class="lrt"><b>${esc(w.title)}</b><code>${esc(w.key)}</code></div>
-      <div class="lrc"><span class="st">${w.placed?'on dashboard':'library'}</span>
-        <input type="range" min="1" max="12" step="1" value="${w.w}" data-act="size"
-               title="width out of 12 columns">
-        <span class="wv">${w.w}</span></div>
-      <div class="lrb"><button data-act="toggle">${w.placed?'hide':'show'}</button>
-        <a href="/dash?preview=${encodeURIComponent(w.key)}" target="_blank"
-           rel="noopener">preview ↗</a></div>
-    </div>`).join('')
-    : '<div class="b" style="color:#4d5c7d">nothing built yet — ask the agent for a widget</div>';
-}
-
-async function setPlaced(key, placed){
-  const w = widgets.get(key);
-  if (!w) return;
-  w.placed = placed; render(); renderLib();
-  try {
-    const r = await api('/api/dash/place',
-      {method:'POST', body: JSON.stringify({key, placed})});
-    if (!r.ok) throw new Error(((await r.json())||{}).error || r.status);
-  } catch(e){
-    toast({level:'warn', title:`could not ${placed?'show':'hide'} ${key}`,
-           body:String(e.message||e)});
-    poll();
-  }
-}
-
-let sizeTimer = null;
-async function setSize(key, w){
-  const wid = widgets.get(key);
-  if (!wid) return;
-  wid.w = w; render();     // the grid follows the slider immediately
-  clearTimeout(sizeTimer);
-  sizeTimer = setTimeout(async () => {
-    try {
-      const r = await api('/api/dash/size',
-        {method:'POST', body: JSON.stringify({key, w})});
-      if (!r.ok) throw new Error(((await r.json())||{}).error || r.status);
-      const j = await r.json().catch(()=>null);
-      if (j && j.widget){ widgets.set(j.widget.key, j.widget); }
-      render(); renderLib();
-    } catch(e){
-      toast({level:'warn', title:`could not resize ${key}`, body:String(e.message||e)});
-      poll();
-    }
-  }, 220);
-}
-
-function renderNotes(){
-  const n = document.getElementById('belln'), list = document.getElementById('nlist');
-  n.textContent = unread; n.classList.toggle('on', unread > 0);
-  document.getElementById('nact').classList.toggle('on', notes.length > 0);
-  list.innerHTML = notes.length ? notes.map(x=>
-    `<div class="nt ${esc(x.level)}${x.read_at?' read':''}"><div class="t">${esc(x.title)}</div>`
-    + (x.body?`<div class="b">${esc(x.body)}</div>`:'')
-    + `<div class="ts">${esc(hhmm(x.created_at))}${x.read_at?' · seen':''}</div></div>`).join('')
-    : '<div class="b" style="color:#4d5c7d">no notifications yet</div>';
-}
-
-async function markRead(){
-  const dirty = unread > 0 || notes.some(x=>!x.read_at);
-  unread = 0; notes.forEach(x=>x.read_at = x.read_at || new Date().toISOString());
-  renderNotes();
-  if (dirty){ try { await api('/api/dash/notes/read', {method:'POST', body:'{}'}); } catch(e){} }
-}
-
-async function clearNotes(){
-  notes = []; unread = 0; renderNotes();
-  try { await api('/api/dash/notes/clear', {method:'POST', body:'{}'}); } catch(e){}
-}
-
-function toast(x){
-  const el = document.createElement('div');
-  el.className = 'toast ' + (x.level || 'info');
-  el.innerHTML = `<div class="t">${esc(x.title)}</div>` + (x.body?`<div class="b">${esc(x.body)}</div>`:'');
-  document.getElementById('toasts').appendChild(el);
-  setTimeout(()=>{ el.style.transition='opacity .4s'; el.style.opacity='0';
-                   setTimeout(()=>el.remove(), 420); }, 6500);
-}
-
-function pushNote(x, withToast){
-  notes.unshift(x);
-  notes = notes.slice(0, 50);
-  const open = document.getElementById('panel').classList.contains('open');
-  if (open) markRead(); else { unread++; renderNotes(); }
-  if (withToast) toast(x);
-}
-
-function applyState(s){
-  widgets = new Map((s.widgets||[]).map(w=>[w.key, w]));
-  notes = (s.notifications||[]).slice();
-  unread = (s.unread !== undefined) ? s.unread : notes.filter(x=>!x.read_at).length;
-  render(); renderNotes(); renderLib();
-}
-
-function upsert(w){
-  const prev = widgets.get(w.key);
-  widgets.set(w.key, w);
-  render(); renderLib();
-  if (prev && prev.updated_at !== w.updated_at){
-    const el = document.querySelector('.card[data-key="'+w.key+'"]');
-    if (el){ el.classList.add('flash'); setTimeout(()=>el.classList.remove('flash'), 800); }
-  }
-}
-
-function setLive(on, txt){
-  document.getElementById('live').classList.toggle('off', !on);
-  document.getElementById('livetxt').textContent = txt;
-}
-
-function connect(){
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const q = TOKEN ? '?token=' + encodeURIComponent(TOKEN) : '';
-  try { ws = new WebSocket(`${proto}://${location.host}/api/dash/ws${q}`); } catch(e){ return fallback(); }
-  ws.onopen = () => { retry = 0; setLive(true, 'live'); };
-  ws.onmessage = ev => {
-    let m; try { m = JSON.parse(ev.data); } catch(e){ return; }
-    if (m.type === 'state') applyState(m);
-    else if (m.type === 'widget') upsert(m.widget);
-    else if (m.type === 'remove'){ widgets.delete(m.key); render(); renderLib(); }
-    else if (m.type === 'notify') pushNote(m.notification, true);
-    else if (m.type === 'notes'){
-      if (m.cleared) notes = [];
-      else notes.forEach(x=>x.read_at = x.read_at || new Date().toISOString());
-      unread = m.unread || 0; renderNotes();
-    }
-  };
-  ws.onclose = () => { ws.__closed = true; setLive(false, 'reconnecting'); retry++;
-    setTimeout(connect, Math.min(15000, 700 * retry)); };
-  ws.onerror = () => { try { ws.close(); } catch(e){} };
-}
-
-async function poll(){
-  try {
-    const r = await api('/api/dash/state');
-    if (!r.ok) throw new Error(r.status);
-    applyState(await r.json());
-    setLive(true, ws && !ws.__closed ? 'live' : 'poll');
-  } catch(e){ setLive(false, 'offline'); }
-}
-
-document.getElementById('bellbtn').onclick = () => {
-  const panel = document.getElementById('panel');
-  document.getElementById('lib').classList.remove('open');
-  panel.classList.toggle('open');
-  if (panel.classList.contains('open')) markRead();  // seen persists server-side
-};
-document.getElementById('libbtn').onclick = () => {
-  const lib = document.getElementById('lib');
-  document.getElementById('panel').classList.remove('open');
-  lib.classList.toggle('open');
-};
-// Library interactions are delegated: rows are rebuilt on every state push.
-document.getElementById('liblist').addEventListener('click', e => {
-  const btn = e.target.closest('button[data-act="toggle"]');
-  if (!btn) return;
-  const key = btn.closest('.lr').dataset.key, w = widgets.get(key);
-  if (w) setPlaced(key, !w.placed);
-});
-document.getElementById('liblist').addEventListener('input', e => {
-  if (e.target.dataset.act !== 'size') return;
-  const row = e.target.closest('.lr');
-  row.querySelector('.wv').textContent = e.target.value;
-  setSize(row.dataset.key, +e.target.value);
-});
-document.getElementById('nread').onclick = markRead;
-document.getElementById('nclear').onclick = clearNotes;
-// Clicking anywhere outside the alert panel dismisses it (the bell keeps its toggle:
-// the handler above must still be able to open it, so clicks on the button are ignored).
-document.addEventListener('click', e => {
-  const panel = document.getElementById('panel'), bell = document.getElementById('bellbtn');
-  if (panel.classList.contains('open') && !panel.contains(e.target) && !bell.contains(e.target)){
-    panel.classList.remove('open');
-  }
-  const lib = document.getElementById('lib'), libbtn = document.getElementById('libbtn');
-  if (lib.classList.contains('open') && !lib.contains(e.target) && !libbtn.contains(e.target)){
-    lib.classList.remove('open');
-  }
-});
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape'){
-    document.getElementById('panel').classList.remove('open');
-    document.getElementById('lib').classList.remove('open');
-  }
-  if (e.key === 'r' && (e.metaKey || e.ctrlKey)) location.reload();
-});
-
-poll(); connect();
-// Always keep a slow HTTP poll running: a WebSocket can go half-dead (sleep, proxy)
-// without firing onclose, and then the page would look frozen while claiming "live".
-setInterval(poll, Math.max(10, REFRESH_S) * 1000);
-</script>
-</body></html>
-"""
+PAGE = _asset("dash.html")   # markup with __CSS_V__/__JS_V__ placeholders
+JS_SRC = _asset("dash.js")   # client with __TOKEN__/__REFRESH_S__ placeholders

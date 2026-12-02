@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AGENT // DASHBOARD</title>
+<link rel="stylesheet" href="/dash/app.css?v=__CSS_V__">
+</head>
+<body class="px-3 pb-10 sm:px-[22px]">
+<header class="flex flex-wrap items-center gap-4 border-b border-line py-[22px] pb-4">
+  <h1 class="glitch" data-t="AGENT // DASHBOARD">AGENT <span>//</span> DASHBOARD</h1>
+  <div class="flex-1"></div>
+  <div class="chip"><span class="dot" id="live"></span><span id="livetxt">connecting</span></div>
+  <div class="chip">widgets <b id="wcount">0</b></div>
+  <button class="bell" id="libbtn">▤ library <span class="n" id="libn">0</span></button>
+  <button class="bell" id="bellbtn">◈ alerts <span class="n" id="belln">0</span></button>
+  <button onclick="location.href='/'">admin</button>
+</header>
+
+<div id="pbar" class="pbar"></div>
+<main id="grid" class="mt-5 grid grid-cols-2 gap-3.5 md:grid-cols-12"></main>
+<footer id="foot" class="mt-6 text-[10px] uppercase tracking-[1.5px] text-[#3f4d6b]">—</footer>
+
+<aside id="panel" class="aside hidden">
+  <h3>// notifications <span id="nact">
+    <button id="nread">mark read</button><button id="nclear">clear</button></span></h3>
+  <div id="nlist"></div>
+</aside>
+
+<aside id="lib" class="aside hidden">
+  <h3>// widget library</h3>
+  <div id="liblist"></div>
+</aside>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="/dash/app.js?v=__JS_V__"></script>
+</body></html>

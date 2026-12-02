@@ -1,0 +1,13 @@
+{
+  "name": "agent-dashboard-web",
+  "private": true,
+  "description": "Tailwind build for the agent dashboard page. The compiled web/dash.css is committed, so the bot itself never needs node.",
+  "scripts": {
+    "build": "tailwindcss -i src.css -o dash.css --minify",
+    "dev": "tailwindcss -i src.css -o dash.css --watch"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.3.5",
+    "tailwindcss": "^4.3.5"
+  }
+}
