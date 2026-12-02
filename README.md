@@ -331,7 +331,8 @@ half-dead WebSockets. Feeds are computed in-process from `bot/livedata.py`
 ring buffer), so "tell me when it finishes" works without leaving a browser open on the tab.
 Opening the panel acknowledges them server-side (`read_at`), so the unread badge stays gone
 across polls and reloads instead of being resurrected by the next `/api/dash/state`; entries
-stay readable (dimmed, "seen") until **clear** deletes them.
+stay readable (dimmed, "seen") until **clear** deletes them. The panel closes on `Esc`, on
+the bell again, or on any click outside it.
 
 Endpoints (all under the same `webui.token` auth as the admin page, WebSocket via
 `?token=`): `GET /dash`, `GET /api/dash/state`, `GET /api/dash/ws`,
