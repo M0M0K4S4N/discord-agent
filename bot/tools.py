@@ -214,7 +214,9 @@ async def _memory_write(ctx: ToolContext, content: str) -> str:
 
 # ---------- reminders ----------
 
-async def _remind(ctx: ToolContext, due, text: str, channel_id: str | None = None) -> str:
+async def _remind(ctx: ToolContext, text: str, due=None, channel_id: str | None = None,
+                  repeat: str = "once", at: str | None = None, days=None,
+                  every_minutes: int | None = None, action: str = "say") -> str:
     store = ctx.reminders
     if store is None:
         return "ERROR: reminders are disabled (reminders.enabled)"
@@ -224,16 +226,56 @@ async def _remind(ctx: ToolContext, due, text: str, channel_id: str | None = Non
     ch = digits or (sess.session_key if sess else "")
     if not ch:
         return "ERROR: cannot determine the channel — pass the numeric channel id or omit channel_id"
+    kind = (repeat or "once").strip().lower()
+    due_ts = None
+    if due not in (None, ""):
+        try:
+            due_ts = store.parse_due(due)
+        except ValueError as e:
+            return f"ERROR: bad 'due' ({e})"
+    elif kind == "once":
+        return "ERROR: 'due' is required unless repeat is daily/weekly/interval"
+    rule: dict = {}
+    if kind in ("daily", "weekly"):
+        if not at:
+            return f"ERROR: repeat '{kind}' needs 'at' = HH:MM (server timezone)"
+        rule["at"] = str(at)
+        if kind == "weekly":
+            if days in (None, "", []):
+                return "ERROR: repeat 'weekly' needs 'days' = [0..6], Mon=0"
+            rule["days"] = days if isinstance(days, list) else [
+                int(d) for d in re.findall(r"\d", str(days))]
+    elif kind == "interval":
+        if not every_minutes:
+            return "ERROR: repeat 'interval' needs 'every_minutes'"
+        rule["every_min"] = int(every_minutes)
     try:
-        due_ts = store.parse_due(due)
-    except ValueError as e:
-        return f"ERROR: bad 'due' ({e})"
-    try:
-        r = store.add(ch, str(text), due_ts, user_id=sess.user_id if sess else None)
+        r = store.add(ch, str(text), due_ts, user_id=sess.user_id if sess else None,
+                      kind=kind, rule=rule, action=str(action or "say"))
     except ValueError as e:
         return f"ERROR: {e}"
-    return (f"scheduled reminder #{r.id} — fires <t:{int(r.due)}:R> "
-            f"(unix {int(r.due)}) in channel {r.channel_id}")
+    every = "" if r.kind == "once" else f" ({_rule_text(r)})"
+    dash = getattr(ctx, "dashboard", None)
+    if dash is not None:
+        await dash.push_schedules()  # the dashboard list is a live view
+    return (f"scheduled reminder #{r.id} — next <t:{int(r.due)}:R> (unix {int(r.due)}){every} "
+            f"in channel {r.channel_id} as {r.action}")
+
+
+def _rule_text(r) -> str:
+    import json
+    try:
+        rule = json.loads(r.rule or "{}")
+    except Exception:
+        rule = {}
+    if r.kind == "interval":
+        return f"every {rule.get('every_min')}m"
+    if r.kind == "weekly":
+        names = "Mon Tue Wed Thu Fri Sat Sun".split()
+        return f"{','.join(names[d] for d in rule.get('days', []))} at {rule.get('at')}"
+    if r.kind == "daily":
+        return f"daily at {rule.get('at')}"
+    return "once"
 
 
 async def _remind_list(ctx: ToolContext) -> str:
@@ -242,16 +284,22 @@ async def _remind_list(ctx: ToolContext) -> str:
     items = ctx.reminders.pending()
     if not items:
         return "(no pending reminders)"
-    return "\n".join(
-        f"#{r.id} — due <t:{int(r.due)}:R> (unix {int(r.due)}): {r.text}" for r in items
-    )
+    lines = []
+    for r in items:
+        state = "" if r.enabled else " [paused]"
+        extra = f" · {_rule_text(r)} · {r.action} · fired {r.fires}x" if r.kind != "once" else ""
+        lines.append(f"#{r.id} — next <t:{int(r.due)}:R> (unix {int(r.due)}){extra}{state}: {r.text}")
+    return "\n".join(lines)
 
 
 async def _remind_cancel(ctx: ToolContext, id: str) -> str:
     if ctx.reminders is None:
         return "ERROR: reminders are disabled (reminders.enabled)"
-    return (f"cancelled reminder #{id}" if ctx.reminders.cancel(str(id))
-            else f"no pending reminder #{id} (use remind_list)")
+    ok = ctx.reminders.cancel(str(id))
+    dash = getattr(ctx, "dashboard", None)
+    if ok and dash is not None:
+        await dash.push_schedules()
+    return (f"cancelled reminder #{id}" if ok else f"no pending reminder #{id} (use remind_list)")
 
 
 # ---------- knowledge ----------
@@ -416,26 +464,41 @@ class ToolRegistry:
         if self.ctx.cfg.reminders.enabled and self.ctx.reminders is not None:
             self._add(Tool(
                 "remind",
-                "Schedule a reminder that will be posted back into a channel at a specific "
-                "time. 'due' = unix seconds or ISO 8601 datetime (include the UTC offset; "
-                "bare local times use the server timezone).",
+                "Schedule something that fires later in a channel: a one-off reminder, a "
+                "recurring one (daily / weekly / every N minutes), or a scheduled agent "
+                "task. 'due' = unix seconds or ISO 8601 datetime; omit it when repeat is "
+                "daily/weekly/interval. Recurring items are rescheduled after each fire "
+                "and never replay missed runs.",
                 {"type": "object",
-                 "properties": {"due": {"type": ["string", "number"],
-                                        "description": "ISO 8601 datetime or unix seconds"},
-                                "text": {"type": "string",
-                                         "description": "short message shown when it fires"},
-                                "channel_id": {"type": "string",
-                                               "description": "numeric Discord channel id; OMIT to use the current channel"}},
-                 "required": ["due", "text"], "additionalProperties": False},
+                 "properties": {
+                     "text": {"type": "string",
+                              "description": "message to post, or the prompt when action='agent'"},
+                     "due": {"type": ["string", "number"],
+                             "description": "ISO 8601 datetime or unix seconds (required for repeat='once')"},
+                     "channel_id": {"type": "string",
+                                    "description": "numeric Discord channel id; OMIT to use the current channel"},
+                     "repeat": {"type": "string", "enum": ["once", "daily", "weekly", "interval"],
+                                "default": "once", "description": "recurrence kind"},
+                     "at": {"type": "string",
+                            "description": "HH:MM (24h, server timezone) for repeat=daily/weekly"},
+                     "days": {"type": "array", "items": {"type": "integer"},
+                              "description": "for repeat=weekly: 0=Mon … 6=Sun"},
+                     "every_minutes": {"type": "integer",
+                                       "description": "for repeat=interval"},
+                     "action": {"type": "string", "enum": ["say", "agent"], "default": "say",
+                                "description": "'say' posts the text; 'agent' runs one agent turn "
+                                               "with the text as prompt and posts the answer"}},
+                 "required": ["text"], "additionalProperties": False},
                 _remind))
             self._add(Tool(
                 "remind_list",
-                "List every pending reminder (id, fire time, text)",
+                "List every scheduled item: one-off reminders, recurring schedules and "
+                "scheduled agent tasks (id, next fire, rule, action, pause state)",
                 {"type": "object", "properties": {}, "additionalProperties": False},
                 _remind_list))
             self._add(Tool(
                 "remind_cancel",
-                "Cancel a pending reminder by its id",
+                "Cancel (delete) a scheduled item — one-off reminder or recurring schedule",
                 {"type": "object",
                  "properties": {"id": {"type": "string", "description": "reminder id"}},
                  "required": ["id"], "additionalProperties": False},

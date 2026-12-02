@@ -344,6 +344,36 @@ class AgentBot(discord.Client):
                 f"| MCP: {mcp_summary} | plugins: {plug_summary} "
                 f"| knowledge: {kb_summary} | {ident_summary}")
 
+    async def run_scheduled(self, channel_id: str, prompt: str) -> bool:
+        """Scheduled agent task: run one agent turn in the channel and post the answer.
+
+        Wired to Reminders.agent by main.py, so a schedule with action='agent' can
+        wake the model on a timer (a reminder with action='say' just posts text).
+        """
+        try:
+            ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+        except Exception as e:
+            log.warning("scheduled task: channel %s unavailable (%s)", channel_id, e)
+            return False
+        try:
+            reply = await self.agent.run(
+                str(channel_id), f"[scheduled task] {prompt}", is_admin=True, user_id=None)
+        except Exception as e:
+            log.exception("scheduled task failed")
+            reply = f"⚠️ scheduled task error: `{e}`"
+        send = getattr(ch, "send", None)  # text/thread/DM channels only
+        if send is None:
+            log.warning("scheduled task: channel %s cannot receive messages", channel_id)
+            return False
+        ok = True
+        for chunk in _split_message((reply or "").strip() or "(empty reply)"):
+            try:
+                await send(chunk)
+            except Exception as e:
+                log.warning("scheduled task: send failed (%s)", e)
+                ok = False
+        return ok
+
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or self.user is None:
             return

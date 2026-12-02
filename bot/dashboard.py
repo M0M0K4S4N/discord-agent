@@ -37,6 +37,10 @@ WIDGET_TYPES: tuple[str, ...] = (
     "list",      # checklist/feed:    {"items": [{"title": "x", "meta": "10:00", "badge": "new"}]}
     "progress",  # progress bars:     {"items": [{"label": "disk", "value": 62, "max": 100}]}
     "markdown",  # small text block:  {"text": "## heading\\n- point"}
+    "gauge",     # radial dial:       {"value": 72, "max": 100, "unit": "%", "label": "load"}
+    "heatmap",   # calendar grid:     {"values": [0,1,3,...], "cols": 7, "labels": ["Mon"]}
+    "timeline",  # event rail:        {"items": [{"time": "09:12", "title": "deploy", "note": "ok"}]}
+    "code",      # monospace block:   {"text": "GET /health 200", "lang": "http"}
 )
 ACCENTS: tuple[str, ...] = ("cyan", "magenta", "lime", "amber", "violet")
 LEVELS: tuple[str, ...] = ("info", "success", "warn", "error")
@@ -209,6 +213,46 @@ def _normalize_payload(kind: str, payload: Any) -> dict:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("payload.text must be a non-empty string")
         return {"text": text[:4000]}
+
+    if kind == "gauge":
+        value = _num(payload.get("value"), "payload.value")
+        max_v = _num(payload.get("max", 100), "payload.max") or 100.0
+        return {"value": value, "max": max_v,
+                "unit": _clip(payload.get("unit", ""), 16),
+                "label": _clip(payload.get("label", ""), 40)}
+
+    if kind == "heatmap":
+        values = payload.get("values")
+        if not isinstance(values, list) or not values:
+            raise ValueError("payload.values must be a non-empty list of numbers")
+        if len(values) > 210:  # 7 cols x 30 rows is already more than a card shows
+            raise ValueError("payload.values supports at most 210 cells")
+        try:
+            cells = [max(0.0, _num(v, f"payload.values[{i}]")) for i, v in enumerate(values)]
+        except ValueError:
+            raise
+        cols = int(payload.get("cols") or 7)
+        if not 2 <= cols <= 14:
+            raise ValueError("payload.cols must be between 2 and 14")
+        labels = payload.get("labels") if isinstance(payload.get("labels"), list) else []
+        return {"values": cells, "cols": cols,
+                "labels": [_clip(x, 8) for x in labels[:cols]]}
+
+    if kind == "timeline":
+        out = []
+        for i, it in enumerate(_items(payload, limit=30)):
+            if not isinstance(it, dict):
+                raise ValueError(f"payload.items[{i}] must be an object")
+            out.append({"time": _clip(it.get("time", ""), 20),
+                        "title": _clip(it.get("title", f"event {i + 1}"), 90),
+                        "note": _clip(it.get("note", ""), 160)})
+        return {"items": out}
+
+    if kind == "code":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("payload.text must be a non-empty string")
+        return {"text": text[:2000], "lang": _clip(payload.get("lang", ""), 16)}
 
     raise ValueError(f"unknown widget type {kind!r}; valid: {', '.join(WIDGET_TYPES)}")
 
@@ -456,6 +500,7 @@ class Dashboard:
     store: DashboardStore
     hub: DashboardHub
     live_sources: dict[str, Any] = field(default_factory=dict)
+    schedules: Any = None  # Reminders store, attached by main.py when enabled
     _task: Any = None
 
     @classmethod
@@ -532,7 +577,61 @@ class Dashboard:
             "live_refresh_s": int(getattr(self.cfg, "live_refresh_s", 15) or 15),
             "max_widgets": int(getattr(self.cfg, "max_widgets", 40) or 40),
             "live_feeds": self.feed_names(),
+            "schedules": self.schedule_list(),
+            "schedules_max": int(getattr(getattr(self.schedules, "cfg", None),
+                                         "max_pending", 20) or 20) if self.schedules else 0,
         }
+
+    # ---------- schedules ----------
+
+    def attach_schedules(self, store: Any) -> None:
+        """Wire the reminder/schedule store in and push every change to the page."""
+        self.schedules = store
+        store.on_change = self.push_schedules
+
+    def schedule_list(self) -> list[dict]:
+        return self.schedules.public() if self.schedules is not None else []
+
+    async def push_schedules(self) -> None:
+        await self.hub.broadcast({"type": "schedules", "schedules": self.schedule_list()})
+
+    async def schedule_add(self, data: dict) -> dict:
+        store = self.schedules
+        if store is None:
+            raise ValueError("reminders are disabled (reminders.enabled)")
+        kind = str(data.get("kind") or data.get("repeat") or "once").strip().lower()
+        action = str(data.get("action") or "say").strip().lower()
+        channel_id = str(data.get("channel_id") or "").strip()
+        if not channel_id.isdigit():
+            raise ValueError("channel_id must be a numeric Discord channel id")
+        rule = data.get("rule") if isinstance(data.get("rule"), dict) else {}
+        due = data.get("due")
+        due_ts = None
+        if due not in (None, ""):
+            due_ts = store.parse_due(due)
+        item = store.add(channel_id, data.get("text"), due_ts,
+                         user_id=(str(data.get("user_id")) if data.get("user_id") else None),
+                         kind=kind, rule=rule, action=action)
+        await self.push_schedules()
+        return next(s for s in store.public() if s["id"] == item.id)
+
+    async def schedule_cancel(self, rid: str) -> bool:
+        if self.schedules is None:
+            raise ValueError("reminders are disabled (reminders.enabled)")
+        ok = self.schedules.cancel(str(rid))
+        if ok:
+            await self.push_schedules()
+        return ok
+
+    async def schedule_toggle(self, rid: str, enabled: bool) -> dict | None:
+        if self.schedules is None:
+            raise ValueError("reminders are disabled (reminders.enabled)")
+        item = self.schedules.set_enabled(str(rid), bool(enabled))
+        if item is not None:
+            await self.push_schedules()
+        if item is None:
+            return None
+        return next((s for s in self.schedules.public() if s["id"] == item.id), None)
 
     async def mark_read(self) -> int:
         """Opening the alerts panel acknowledges everything server-side, so a poll
@@ -831,6 +930,59 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
     async def clear_notes(request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "removed": await dash.clear_notes()})
 
+    # Schedules: the dashboard is the user's own control panel, so add / cancel /
+    # pause live here next to the list it renders.
+
+    async def schedules(request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "schedules": dash.schedule_list()})
+
+    async def schedule_add(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        try:
+            item = await dash.schedule_add(data)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"ok": True, "schedule": item})
+
+    async def schedule_cancel(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        rid = str(data.get("id") or "").strip()
+        if not rid:
+            return web.json_response({"error": "id is required"}, status=400)
+        try:
+            ok = await dash.schedule_cancel(rid)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"ok": ok}, status=200 if ok else 404)
+
+    async def schedule_toggle(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        rid = str(data.get("id") or "").strip()
+        if not rid:
+            return web.json_response({"error": "id is required"}, status=400)
+        try:
+            enabled = _flag(data.get("enabled", True))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if enabled is None:
+            return web.json_response({"error": "enabled is required"}, status=400)
+        try:
+            item = await dash.schedule_toggle(rid, bool(enabled))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        if item is None:
+            return web.json_response({"error": f"no schedule with id '{rid}'"}, status=404)
+        return web.json_response({"ok": True, "schedule": item})
+
     app.router.add_get("/dash", page)
     app.router.add_get("/dash/app.css", app_css)
     app.router.add_get("/dash/app.js", app_js)
@@ -844,6 +996,10 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
     app.router.add_post("/api/dash/notify", notify)
     app.router.add_post("/api/dash/notes/read", read_notes)
     app.router.add_post("/api/dash/notes/clear", clear_notes)
+    app.router.add_get("/api/dash/schedules", schedules)
+    app.router.add_post("/api/dash/schedule/add", schedule_add)
+    app.router.add_post("/api/dash/schedule/cancel", schedule_cancel)
+    app.router.add_post("/api/dash/schedule/toggle", schedule_toggle)
 
 
 # ---------- static assets ----------

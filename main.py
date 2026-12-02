@@ -107,6 +107,9 @@ def main() -> None:
     bot.dashboard = dash
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
+        reminders.agent = bot.run_scheduled  # action='agent' schedules run one agent turn
+    if reminders is not None and dash is not None:
+        dash.attach_schedules(reminders)  # dashboard panel + push on every change
     log.info(
         "starting: %d skills, %d mcp servers, %d plugins, %d knowledge docs, %d dashboard widgets, "
         "model=%s @ %s",
