@@ -485,3 +485,137 @@ def test_livedata_activity_reads_history(tmp_path):
     assert out["items"][-1]["value"] == 2            # today
     assert out["items"][-6]["value"] == 1            # five days back
     assert activity(tmp_path / "missing.db", days=3)["items"][-1]["value"] == 0
+
+
+# ---------- widget library (drafts, placement, size, preview) ----------
+
+def test_new_widgets_start_in_the_library(store):
+    w = store.save({"key": "cpu", "type": "metric", "payload": {"value": 1}})
+    assert w["placed"] is False
+    on = store.save({"key": "gpu", "type": "metric", "payload": {"value": 2},
+                     "placed": True})
+    assert on["placed"] is True
+    assert store.get("cpu")["placed"] is False
+
+
+def test_editing_a_placed_widget_leaves_it_on_the_grid(store):
+    store.save({"key": "cpu", "type": "metric", "payload": {"value": 1}, "placed": True})
+    edited = store.save({"key": "cpu", "type": "metric", "title": "CPU load",
+                         "payload": {"value": 2}})
+    assert edited["placed"] is True and edited["title"] == "CPU load"
+
+
+def test_place_and_resize_keep_everything_else(dash):
+    async def drive():
+        ws = FakeWS()
+        await dash.hub.add(ws)
+        w = await dash.save({"key": "k", "type": "stats", "title": "K",
+                             "payload": {"items": [{"label": "a", "value": 1}]},
+                             "accent": "lime"})
+        assert w["placed"] is False
+        shown = await dash.place("k", True)
+        assert shown["placed"] is True and ws.sent[-1]["widget"]["placed"] is True
+        wide = await dash.resize("k", 9)
+        assert wide["w"] == 9 and wide["accent"] == "lime"
+        assert wide["payload"]["items"][0]["label"] == "a"
+        hidden = await dash.place("k", False)
+        assert hidden["placed"] is False
+        with pytest.raises(ValueError, match="no widget"):
+            await dash.place("nope", True)
+        with pytest.raises(ValueError, match="between 1 and 12"):
+            await dash.resize("k", 13)
+    asyncio.run(drive())
+
+
+def test_old_database_gains_the_placed_column(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("""CREATE TABLE widgets (key TEXT PRIMARY KEY, type TEXT NOT NULL,
+        title TEXT NOT NULL, subtitle TEXT NOT NULL DEFAULT '',
+        payload TEXT NOT NULL DEFAULT '{}', w INTEGER NOT NULL DEFAULT 4,
+        pos INTEGER NOT NULL DEFAULT 0, accent TEXT NOT NULL DEFAULT 'cyan',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+    conn.execute("INSERT INTO widgets (key, type, title, created_at, updated_at) "
+                 "VALUES ('legacy', 'metric', 'Legacy', '2026-01-01', '2026-01-01')")
+    conn.commit()
+    conn.close()
+    s = DashboardStore(db, max_widgets=5)
+    try:
+        # Widgets built before the library existed keep showing on the grid.
+        legacy = s.get("legacy")
+        assert legacy is not None and legacy["placed"] is True
+        fresh = s.save({"key": "new", "type": "metric", "payload": {"value": 1}})
+        assert fresh is not None and fresh["placed"] is False
+    finally:
+        s.close()
+
+
+def test_place_and_size_routes(dash):
+    async def drive():
+        app = web.Application()
+        register_routes(app, dash)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            await client.post("/api/dash/widget", json={
+                "key": "k", "type": "metric", "payload": {"value": 1}})
+            shown = await client.post("/api/dash/place", json={"key": "k", "placed": True})
+            assert shown.status == 200
+            assert (await shown.json())["widget"]["placed"] is True
+            bad = await client.post("/api/dash/place", json={"key": "ghost"})
+            assert bad.status == 404
+            sized = await client.post("/api/dash/size", json={"key": "k", "w": 7})
+            assert sized.status == 200 and (await sized.json())["widget"]["w"] == 7
+            assert (await client.post("/api/dash/size",
+                                      json={"key": "k", "w": 0})).status == 400
+            assert (await client.post("/api/dash/size",
+                                      json={"key": "ghost", "w": 4})).status == 404
+            assert (await client.post("/api/dash/place", json={})).status == 400
+        finally:
+            await client.close()
+    asyncio.run(drive())
+
+
+def test_preview_tool_and_helper(tmp_path):
+    from types import SimpleNamespace
+
+    from bot.dashboard import (_dash_get, _dash_place, _dash_preview, _dash_put,
+                               _dash_widgets)
+
+    class Ctx:
+        cfg: object
+        dashboard: Dashboard | None
+
+    ctx = Ctx()
+    ctx.cfg = SimpleNamespace(webui=SimpleNamespace(host="0.0.0.0", port=8321))
+    ctx.dashboard = Dashboard.open(DashboardCfg(db=str(tmp_path / "d.db")), tmp_path / "d.db")
+
+    async def drive():
+        out = await _dash_put(ctx, key="k", type="metric", title="K",
+                              payload={"value": 3})
+        assert "library" in out and "place=true" in out
+        got = json.loads(await _dash_get(ctx, "K"))
+        assert got["key"] == "k" and got["placed"] is False
+        assert (await _dash_get(ctx, "nope")).startswith("ERROR: no widget")
+        preview = await _dash_preview(ctx, "k")
+        assert "http://127.0.0.1:8321/dash?preview=k" in preview
+        assert "in library" in await _dash_widgets(ctx)
+        assert "on the dashboard" in await _dash_place(ctx, key="k", placed=True)
+        assert "on dashboard" in await _dash_widgets(ctx)
+        assert "hidden from the dashboard" in await _dash_place(ctx, key="k", placed=False)
+        assert "in library" in await _dash_widgets(ctx)
+        direct = await _dash_put(ctx, key="g", type="metric", payload={"value": 1},
+                                 place=True)
+        assert "it is on the dashboard" in direct
+    asyncio.run(drive())
+    ctx.dashboard.close()
+
+
+def test_page_ships_the_library_preview_and_the_preview_mode():
+    from bot.dashboard import PAGE
+    assert "/api/dash/place" in PAGE and "/api/dash/size" in PAGE
+    assert "widget library" in PAGE and 'data-act="toggle"' in PAGE
+    assert "URLSearchParams(location.search).get('preview')" in PAGE
+    assert "?preview=" in PAGE
+    assert "function renderLib" in PAGE

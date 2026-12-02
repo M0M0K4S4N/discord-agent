@@ -15,7 +15,8 @@ import httpx
 
 from .config import Config
 from .dashboard import (ACCENTS, WIDGET_TYPES, Dashboard, _dash_delete,
-                        _dash_notify, _dash_put, _dash_widgets)
+                        _dash_get, _dash_notify, _dash_place, _dash_preview,
+                        _dash_put, _dash_widgets)
 from .knowledge import KnowledgeStore
 from .mcp_bridge import MCPManager
 from .reminders import Reminders
@@ -532,9 +533,38 @@ class ToolRegistry:
                 and getattr(self.ctx.cfg.dashboard, "agent_edit", True):
             self._add(Tool(
                 "dash_widgets",
-                "List the widgets currently on the user's agent dashboard (/dash).",
+                "List every widget you have built (on the dashboard and in the library) "
+                "with its key. Use the key to edit that exact widget.",
                 {"type": "object", "properties": {}, "additionalProperties": False},
                 _dash_widgets))
+            self._add(Tool(
+                "dash_get",
+                "Read one widget's full definition (type, title, payload, w, accent, live, "
+                "placed) before editing it — pass the key the user gave you.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string",
+                                        "description": "widget key, e.g. cpu-load"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_get))
+            self._add(Tool(
+                "dash_preview",
+                "Get a URL that renders one widget alone and live, for the user to look at "
+                "before it goes on their dashboard.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_preview))
+            self._add(Tool(
+                "dash_place",
+                "Show or hide an existing widget on the user's dashboard. Widgets you build "
+                "stay in the library until the user (or this tool) puts them on the grid.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string"},
+                                "placed": {"type": "boolean",
+                                           "description": "true = show on the dashboard, "
+                                                          "false = hide (keep in library)"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_place))
             self._add(Tool(
                 "dash_put",
                 "Create or update one dashboard widget (upsert by key — same key = update "
@@ -545,7 +575,9 @@ class ToolRegistry:
                 "progress {items:[{label,value,max}]}; markdown {text}. "
                 "Pass `live` (uptime/tokens/resources/activity) instead of a payload that "
                 "goes stale: the bot recomputes it every few seconds and pushes changes. "
-                "The page is live — the user sees the change immediately.",
+                "New widgets land in the widget library, not on the dashboard — the user "
+                "picks what to show and how wide; pass place=true to put it on the grid now. "
+                "Same key = edit in place: always pass the key the user named.",
                 {"type": "object",
                  "properties": {
                      "key": {"type": "string",
@@ -561,7 +593,12 @@ class ToolRegistry:
                      "live": {"type": "string",
                               "description": "server-computed feed: uptime, tokens, "
                                              "resources, activity — omits the need to "
-                                             "refresh the payload yourself"}},
+                                             "refresh the payload yourself"},
+                     "place": {"type": "boolean",
+                               "description": "put it straight on the dashboard grid; "
+                                              "omit to leave it in the library for the "
+                                              "user to pick"},
+                 },
                  "required": ["key", "type"], "additionalProperties": False},
                 _dash_put))
             self._add(Tool(

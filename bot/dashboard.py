@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS widgets (
     pos INTEGER NOT NULL DEFAULT 0,
     accent TEXT NOT NULL DEFAULT 'cyan',
     live TEXT NOT NULL DEFAULT '',
+    placed INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -74,6 +75,20 @@ def _now() -> str:
 def _clip(text: Any, limit: int = MAX_TEXT) -> str:
     s = str(text if text is not None else "").strip()
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _flag(value: Any) -> bool | None:
+    """Tri-state boolean for optional flags: None means "the caller said nothing"."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("", "0", "false", "no", "off"):
+        return False
+    if text in ("1", "true", "yes", "on"):
+        return True
+    raise ValueError(f"expected a boolean, got {value!r}")
 
 
 def _num(value: Any, field: str) -> float:
@@ -245,6 +260,7 @@ def _row_to_widget(row: sqlite3.Row) -> dict:
         "pos": row["pos"],
         "accent": row["accent"],
         "live": row["live"] or None,
+        "placed": bool(row["placed"]),
         "updated_at": row["updated_at"],
     }
 
@@ -269,6 +285,10 @@ class DashboardStore:
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(widgets)")}
         if "live" not in have:
             self.conn.execute("ALTER TABLE widgets ADD COLUMN live TEXT NOT NULL DEFAULT ''")
+        if "placed" not in have:
+            # Everything that existed before the library keeps showing on the grid.
+            self.conn.execute(
+                "ALTER TABLE widgets ADD COLUMN placed INTEGER NOT NULL DEFAULT 1")
         note_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(notifications)")}
         if "read_at" not in note_cols:
             self.conn.execute(
@@ -298,25 +318,38 @@ class DashboardStore:
             raise ValueError(
                 f"dashboard is full ({self.max_widgets} widgets) — remove one with dash_delete first")
         merged = normalize_widget(data, existing=existing)
+        placed = _flag(data.get("placed"))
+        if placed is None:
+            placed = bool(existing["placed"]) if existing else False  # new = library
+        merged["placed"] = placed
         ts = _now()
         if existing is None:
             pos = merged["pos"] or (max((w["pos"] for w in self.widgets()), default=0) + 1)
             merged["pos"] = pos
             self.conn.execute(
                 "INSERT INTO widgets (key, type, title, subtitle, payload, w, pos, accent, live,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " placed, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (merged["key"], merged["type"], merged["title"], merged["subtitle"],
                  json.dumps(merged["payload"], ensure_ascii=False), merged["w"], pos,
-                 merged["accent"], merged["live"], ts, ts))
+                 merged["accent"], merged["live"], int(placed), ts, ts))
         else:
             self.conn.execute(
                 "UPDATE widgets SET type=?, title=?, subtitle=?, payload=?, w=?, pos=?,"
-                " accent=?, live=?, updated_at=? WHERE key=?",
+                " accent=?, live=?, placed=?, updated_at=? WHERE key=?",
                 (merged["type"], merged["title"], merged["subtitle"],
                  json.dumps(merged["payload"], ensure_ascii=False), merged["w"],
-                 merged["pos"], merged["accent"], merged["live"], ts, merged["key"]))
+                 merged["pos"], merged["accent"], merged["live"], int(placed), ts,
+                 merged["key"]))
         self.conn.commit()
         return self.get(merged["key"]) or {}
+
+    def set_placed(self, key: str, placed: bool) -> dict | None:
+        """Show/hide a widget on the grid without touching its definition."""
+        self.conn.execute(
+            "UPDATE widgets SET placed = ?, updated_at = updated_at WHERE key = ?",
+            (1 if placed else 0, str(key).lower()))
+        self.conn.commit()
+        return self.get(str(key).lower())
 
     def set_payload(self, key: str, payload: dict) -> dict | None:
         """Replace one widget's payload (used by live feeds). No restyle, no revalidate."""
@@ -521,6 +554,22 @@ class Dashboard:
         await self.hub.broadcast({"type": "widget", "widget": widget})
         return widget
 
+    async def place(self, key: str, placed: bool) -> dict:
+        """Show/hide one widget on the central grid (the library keeps it)."""
+        widget = self.store.set_placed(str(key).lower(), bool(placed))
+        if widget is None:
+            raise ValueError(f"no widget with key {key!r} (see dash_widgets)")
+        await self.hub.broadcast({"type": "widget", "widget": widget})
+        return widget
+
+    async def resize(self, key: str, w: int) -> dict:
+        """Change a widget's width in the 12-column grid, keeping everything else."""
+        return await self.save({"key": str(key).lower(), "w": int(w)})
+
+    def preview_url(self, key: str) -> str:
+        """Relative URL that renders one widget alone, live, for eyeballing."""
+        return f"/dash?preview={key}"
+
     async def remove(self, key: str) -> bool:
         ok = self.store.remove(str(key).lower())
         if ok:
@@ -554,28 +603,81 @@ async def _dash_widgets(ctx) -> str:
         return "ERROR: dashboard is disabled (dashboard.enabled)"
     rows = dash.store.widgets()
     if not rows:
-        return "(dashboard is empty — add one with dash_put)"
-    return "\n".join(
-        f"- {w['key']} [{w['type']}] {w['title']} (w={w['w']}, accent={w['accent']})"
-        for w in rows)
+        return "(no widgets yet — create one with dash_put)"
+    lines = []
+    for w in rows:
+        where = "on dashboard" if w["placed"] else "in library"
+        lines.append(f"- {w['key']} [{w['type']}] {w['title']} "
+                     f"(w={w['w']}, accent={w['accent']}, {where})")
+    drafts = sum(0 if w["placed"] else 1 for w in rows)
+    if drafts:
+        lines.append(f"({drafts} of {len(rows)} widget(s) are waiting in the library — "
+                     "the user picks which ones show on /dash)")
+    return "\n".join(lines)
+
+
+async def _dash_get(ctx, key: str) -> str:
+    dash = getattr(ctx, "dashboard", None)
+    if dash is None:
+        return "ERROR: dashboard is disabled (dashboard.enabled)"
+    widget = dash.store.get(str(key).strip().lower())
+    if widget is None:
+        return f"ERROR: no widget with key '{key}' (see dash_widgets)"
+    return json.dumps(widget, ensure_ascii=False, indent=2)
 
 
 async def _dash_put(ctx, key: str, type: str, title: str = "", payload: Any = None,
                     subtitle: str = "", w: int = 4, accent: str = "cyan",
-                    live: str = "") -> str:
+                    live: str = "", place: Any = None) -> str:
     dash = getattr(ctx, "dashboard", None)
     if dash is None:
         return "ERROR: dashboard is disabled (dashboard.enabled)"
+    data = {"key": key, "type": type, "title": title, "subtitle": subtitle,
+            "payload": _as_json(payload), "w": w, "accent": accent, "live": live}
     try:
-        widget = await dash.save({"key": key, "type": type, "title": title,
-                                  "subtitle": subtitle, "payload": _as_json(payload),
-                                  "w": w, "accent": accent, "live": live})
+        want = _flag(place)
+        if want is not None:
+            data["placed"] = want
+        widget = await dash.save(data)
     except ValueError as e:
         return f"ERROR: {e}"
     tail = (f", live feed '{widget['live']}' pushes changes every "
             f"{dash._interval()}s") if widget.get("live") else ""
-    return (f"saved '{widget['key']}' ({widget['type']}){tail} — the dashboard updates live, "
+    if widget["placed"]:
+        where = "it is on the dashboard"
+    else:
+        where = ("it is in the widget library — the user adds it from /dash "
+                 "(or pass place=true to put it on the dashboard right away)")
+    return (f"saved '{widget['key']}' ({widget['type']}){tail} — {where}; "
             f"{len(dash.store.widgets())} widgets total")
+
+
+async def _dash_place(ctx, key: str, placed: bool = True) -> str:
+    dash = getattr(ctx, "dashboard", None)
+    if dash is None:
+        return "ERROR: dashboard is disabled (dashboard.enabled)"
+    try:
+        widget = await dash.place(key, _flag(placed) is not False)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    state = "on the dashboard" if widget["placed"] else "hidden from the dashboard (library)"
+    return f"'{widget['key']}' is now {state}"
+
+
+async def _dash_preview(ctx, key: str) -> str:
+    dash = getattr(ctx, "dashboard", None)
+    if dash is None:
+        return "ERROR: dashboard is disabled (dashboard.enabled)"
+    widget = dash.store.get(str(key).strip().lower())
+    if widget is None:
+        return f"ERROR: no widget with key '{key}' (see dash_widgets)"
+    host = str(getattr(getattr(ctx.cfg, "webui", None), "host", "127.0.0.1") or "127.0.0.1")
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    port = int(getattr(getattr(ctx.cfg, "webui", None), "port", 8321) or 8321)
+    return (f"preview '{widget['key']}' ({widget['type']}, w={widget['w']}): "
+            f"http://{host}:{port}{dash.preview_url(widget['key'])} "
+            "— it renders alone and keeps updating live")
 
 
 async def _dash_delete(ctx, key: str) -> str:
@@ -646,6 +748,44 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
             return web.json_response({"error": "key is required"}, status=400)
         return web.json_response({"ok": await dash.remove(key)})
 
+    async def place_widget(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        key = str(data.get("key") or "").strip().lower()
+        if not key:
+            return web.json_response({"error": "key is required"}, status=400)
+        try:
+            placed = _flag(data.get("placed", True))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        try:
+            widget = await dash.place(key, bool(placed))
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=404)
+        return web.json_response({"ok": True, "widget": widget})
+
+    async def size_widget(request: web.Request) -> web.Response:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "expected JSON"}, status=400)
+        key = str(data.get("key") or "").strip().lower()
+        try:
+            w = int(data.get("w"))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "w must be an integer 1-12"}, status=400)
+        if not key:
+            return web.json_response({"error": "key is required"}, status=400)
+        if dash.store.get(key) is None:
+            return web.json_response({"error": f"no widget with key '{key}'"}, status=404)
+        try:
+            widget = await dash.resize(key, w)
+        except ValueError as e:
+            return web.json_response({"error": str(e)}, status=400)
+        return web.json_response({"ok": True, "widget": widget})
+
     async def clear_widgets(request: web.Request) -> web.Response:
         removed = dash.store.clear()
         await dash.hub.broadcast({"type": "state", **dash.state()})
@@ -678,6 +818,8 @@ def register_routes(app: web.Application, dash: Dashboard) -> None:
     app.router.add_post("/api/dash/widget", save_widget)
     app.router.add_post("/api/dash/delete", delete_widget)
     app.router.add_post("/api/dash/clear", clear_widgets)
+    app.router.add_post("/api/dash/place", place_widget)
+    app.router.add_post("/api/dash/size", size_widget)
     app.router.add_post("/api/dash/notify", notify)
     app.router.add_post("/api/dash/notes/read", read_notes)
     app.router.add_post("/api/dash/notes/clear", clear_notes)
@@ -823,6 +965,30 @@ aside .nt.read .t{color:#9fb0d0}
 #nact button{background:none;border:1px solid #2a3a5c;color:#7d8fb5;font:inherit;
   font-size:9px;letter-spacing:.8px;padding:2px 6px;cursor:pointer;border-radius:2px}
 #nact button:hover{border-color:var(--cyan);color:var(--cyan)}
+#lib{width:380px;top:66px;max-height:76vh}
+body.preview #libbtn,body.preview #bellbtn{display:none}
+#lib h3{color:var(--amber)}
+.lr{border:1px solid var(--line);border-radius:4px;padding:9px 10px;margin-bottom:9px;
+  background:rgba(11,18,32,.6)}
+.lr.draft{border-style:dashed}
+.lrt{display:flex;align-items:baseline;gap:8px;margin-bottom:7px}
+.lrt b{font-size:12px;color:#fff;font-weight:600}
+.lrt code{font-size:9.5px;color:var(--muted);letter-spacing:.4px}
+.lrc{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.lrc .st{font-size:9px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);
+  min-width:74px}
+.lr:not(.draft) .lrc .st{color:var(--lime)}
+.lrc input[type=range]{flex:1;height:3px;accent-color:var(--cyan);cursor:pointer}
+.lrc .wv{font-size:10px;color:var(--cyan);min-width:16px;text-align:right}
+.lrb{display:flex;align-items:center;gap:10px}
+.lrb button{font-size:9px;padding:3px 8px;letter-spacing:1px}
+.lrb a{font-size:9.5px;letter-spacing:.8px;text-transform:uppercase}
+#grid.solo{max-width:960px;margin-left:auto;margin-right:auto}
+#grid.solo .card{grid-column:span 12}
+#pbar{display:none;margin-top:14px;padding:9px 12px;border:1px dashed var(--line);
+  border-radius:5px;font-size:10.5px;letter-spacing:1px;color:var(--muted);
+  text-transform:uppercase}
+#pbar.on{display:block}
 #toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:9px;
   z-index:80;width:min(360px,calc(100vw - 36px))}
 .toast{background:rgba(6,10,18,.98);border:1px solid var(--cyan);border-radius:5px;padding:11px 13px;
@@ -848,14 +1014,17 @@ footer{margin-top:26px;font-size:10px;color:#3f4d6b;letter-spacing:1.5px;text-tr
   <div class="spacer"></div>
   <div class="chip"><span class="dot" id="live"></span><span id="livetxt">connecting</span></div>
   <div class="chip">widgets <b id="wcount">0</b></div>
+  <button class="bell" id="libbtn">▤ library <span class="n" id="libn">0</span></button>
   <button class="bell" id="bellbtn">◈ alerts <span class="n" id="belln">0</span></button>
   <button onclick="location.href='/'">admin</button>
 </header>
+<div id="pbar"></div>
 <div id="grid"></div>
 <footer id="foot">—</footer>
 <aside id="panel"><h3>// notifications <span id="nact">
   <button id="nread">mark read</button><button id="nclear">clear</button></span></h3>
   <div id="nlist"></div></aside>
+<aside id="lib"><h3>// widget library</h3><div id="liblist"></div></aside>
 <div id="toasts"></div>
 <script>
 let TOKEN = (() => {
@@ -959,22 +1128,111 @@ function body(w){
   }
 }
 
-function render(){
-  const grid = document.getElementById('grid');
-  const list = [...widgets.values()].sort((a,b)=>a.pos-b.pos || a.key.localeCompare(b.key));
-  document.getElementById('wcount').textContent = list.length;
-  if (!list.length){
-    grid.innerHTML = `<div id="empty"><b>// NO SIGNAL</b>dashboard is empty — ask the agent to add a widget<br>
-      e.g. “add a metric widget for uptime”</div>`;
-    return;
-  }
-  grid.innerHTML = list.map(w=>`<div class="card ${esc(w.accent)}" data-key="${esc(w.key)}" data-w="${w.w}"
-      style="--w:${w.w}">
+const PREVIEW = new URLSearchParams(location.search).get('preview');
+if (PREVIEW) document.body.classList.add('preview');
+
+function cardHTML(w, solo){
+  const ww = solo ? 12 : w.w;
+  return `<div class="card ${esc(w.accent)}" data-key="${esc(w.key)}" data-w="${ww}" style="--w:${ww}">
       <div class="bar"></div>
       <div class="badge-time">${hhmm(w.updated_at)}</div>
       <h2>${esc(w.title)}${w.live?`<i class="lv" title="live feed: ${esc(w.live)}"></i>`:''}</h2>
       <div class="sub">${esc(w.subtitle||w.key)}</div>
-      <div class="body">${body(w)}</div></div>`).join('');
+      <div class="body">${body(w)}</div></div>`;
+}
+
+function render(){
+  const grid = document.getElementById('grid');
+  const all = [...widgets.values()].sort((a,b)=>a.pos-b.pos || a.key.localeCompare(b.key));
+  // A lone widget previewed from the library: same card, full width, still live.
+  const list = PREVIEW ? all.filter(w=>w.key===PREVIEW) : all.filter(w=>w.placed);
+  document.getElementById('wcount').textContent = list.length;
+  grid.classList.toggle('solo', !!PREVIEW);
+  const bar = document.getElementById('pbar');
+  if (PREVIEW){
+    const found = widgets.get(PREVIEW);
+    bar.classList.add('on');
+    bar.innerHTML = found
+      ? `preview · <b style="color:var(--cyan)">${esc(found.key)}</b> · ${esc(found.type)} · w=${found.w}`
+        + ` · updates live — <a href="/dash">back to dashboard</a>`
+      : `preview · <b>${esc(PREVIEW)}</b> · no widget with that key — <a href="/dash">back to dashboard</a>`;
+  }
+  updateFoot();
+  if (!list.length){
+    grid.innerHTML = PREVIEW
+      ? `<div id="empty"><b>// NO SUCH WIDGET</b>nothing with key “${esc(PREVIEW)}” — check dash_widgets</div>`
+      : all.length
+        ? `<div id="empty"><b>// EMPTY GRID</b>${all.length} widget(s) are waiting in the library`
+          + ` — open ▤ library and press show</div>`
+        : `<div id="empty"><b>// NO SIGNAL</b>dashboard is empty — ask the agent to add a widget<br>`
+          + `e.g. “add a metric widget for uptime”</div>`;
+    return;
+  }
+  grid.innerHTML = list.map(w=>cardHTML(w, !!PREVIEW)).join('');
+}
+
+function updateFoot(){
+  const shown = [...widgets.values()].filter(w=>w.placed).length;
+  document.getElementById('foot').textContent =
+    `// ${new Date().toLocaleTimeString()} · ${shown}/${widgets.size} widgets shown · `
+    + `ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
+}
+
+function renderLib(){
+  const all = [...widgets.values()].sort((a,b)=>
+    (a.title||a.key).localeCompare(b.title||b.key));
+  const drafts = all.filter(w=>!w.placed).length;
+  const n = document.getElementById('libn');
+  n.textContent = drafts;
+  n.classList.toggle('on', drafts > 0);
+  document.getElementById('liblist').innerHTML = all.length ? all.map(w=>`
+    <div class="lr${w.placed?'':' draft'}" data-key="${esc(w.key)}">
+      <div class="lrt"><b>${esc(w.title)}</b><code>${esc(w.key)}</code></div>
+      <div class="lrc"><span class="st">${w.placed?'on dashboard':'library'}</span>
+        <input type="range" min="1" max="12" step="1" value="${w.w}" data-act="size"
+               title="width out of 12 columns">
+        <span class="wv">${w.w}</span></div>
+      <div class="lrb"><button data-act="toggle">${w.placed?'hide':'show'}</button>
+        <a href="/dash?preview=${encodeURIComponent(w.key)}" target="_blank"
+           rel="noopener">preview ↗</a></div>
+    </div>`).join('')
+    : '<div class="b" style="color:#4d5c7d">nothing built yet — ask the agent for a widget</div>';
+}
+
+async function setPlaced(key, placed){
+  const w = widgets.get(key);
+  if (!w) return;
+  w.placed = placed; render(); renderLib();
+  try {
+    const r = await api('/api/dash/place',
+      {method:'POST', body: JSON.stringify({key, placed})});
+    if (!r.ok) throw new Error(((await r.json())||{}).error || r.status);
+  } catch(e){
+    toast({level:'warn', title:`could not ${placed?'show':'hide'} ${key}`,
+           body:String(e.message||e)});
+    poll();
+  }
+}
+
+let sizeTimer = null;
+async function setSize(key, w){
+  const wid = widgets.get(key);
+  if (!wid) return;
+  wid.w = w; render();     // the grid follows the slider immediately
+  clearTimeout(sizeTimer);
+  sizeTimer = setTimeout(async () => {
+    try {
+      const r = await api('/api/dash/size',
+        {method:'POST', body: JSON.stringify({key, w})});
+      if (!r.ok) throw new Error(((await r.json())||{}).error || r.status);
+      const j = await r.json().catch(()=>null);
+      if (j && j.widget){ widgets.set(j.widget.key, j.widget); }
+      render(); renderLib();
+    } catch(e){
+      toast({level:'warn', title:`could not resize ${key}`, body:String(e.message||e)});
+      poll();
+    }
+  }, 220);
 }
 
 function renderNotes(){
@@ -1021,15 +1279,13 @@ function applyState(s){
   widgets = new Map((s.widgets||[]).map(w=>[w.key, w]));
   notes = (s.notifications||[]).slice();
   unread = (s.unread !== undefined) ? s.unread : notes.filter(x=>!x.read_at).length;
-  render(); renderNotes();
-  document.getElementById('foot').textContent =
-    `// ${new Date().toLocaleTimeString()} · ${widgets.size} widgets · ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
+  render(); renderNotes(); renderLib();
 }
 
 function upsert(w){
   const prev = widgets.get(w.key);
   widgets.set(w.key, w);
-  render();
+  render(); renderLib();
   if (prev && prev.updated_at !== w.updated_at){
     const el = document.querySelector('.card[data-key="'+w.key+'"]');
     if (el){ el.classList.add('flash'); setTimeout(()=>el.classList.remove('flash'), 800); }
@@ -1050,7 +1306,7 @@ function connect(){
     let m; try { m = JSON.parse(ev.data); } catch(e){ return; }
     if (m.type === 'state') applyState(m);
     else if (m.type === 'widget') upsert(m.widget);
-    else if (m.type === 'remove'){ widgets.delete(m.key); render(); }
+    else if (m.type === 'remove'){ widgets.delete(m.key); render(); renderLib(); }
     else if (m.type === 'notify') pushNote(m.notification, true);
     else if (m.type === 'notes'){
       if (m.cleared) notes = [];
@@ -1074,21 +1330,47 @@ async function poll(){
 
 document.getElementById('bellbtn').onclick = () => {
   const panel = document.getElementById('panel');
+  document.getElementById('lib').classList.remove('open');
   panel.classList.toggle('open');
   if (panel.classList.contains('open')) markRead();  // seen persists server-side
 };
+document.getElementById('libbtn').onclick = () => {
+  const lib = document.getElementById('lib');
+  document.getElementById('panel').classList.remove('open');
+  lib.classList.toggle('open');
+};
+// Library interactions are delegated: rows are rebuilt on every state push.
+document.getElementById('liblist').addEventListener('click', e => {
+  const btn = e.target.closest('button[data-act="toggle"]');
+  if (!btn) return;
+  const key = btn.closest('.lr').dataset.key, w = widgets.get(key);
+  if (w) setPlaced(key, !w.placed);
+});
+document.getElementById('liblist').addEventListener('input', e => {
+  if (e.target.dataset.act !== 'size') return;
+  const row = e.target.closest('.lr');
+  row.querySelector('.wv').textContent = e.target.value;
+  setSize(row.dataset.key, +e.target.value);
+});
 document.getElementById('nread').onclick = markRead;
 document.getElementById('nclear').onclick = clearNotes;
 // Clicking anywhere outside the alert panel dismisses it (the bell keeps its toggle:
 // the handler above must still be able to open it, so clicks on the button are ignored).
 document.addEventListener('click', e => {
   const panel = document.getElementById('panel'), bell = document.getElementById('bellbtn');
-  if (!panel.classList.contains('open')) return;
-  if (panel.contains(e.target) || bell.contains(e.target)) return;
-  panel.classList.remove('open');
+  if (panel.classList.contains('open') && !panel.contains(e.target) && !bell.contains(e.target)){
+    panel.classList.remove('open');
+  }
+  const lib = document.getElementById('lib'), libbtn = document.getElementById('libbtn');
+  if (lib.classList.contains('open') && !lib.contains(e.target) && !libbtn.contains(e.target)){
+    lib.classList.remove('open');
+  }
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') document.getElementById('panel').classList.remove('open');
+  if (e.key === 'Escape'){
+    document.getElementById('panel').classList.remove('open');
+    document.getElementById('lib').classList.remove('open');
+  }
   if (e.key === 'r' && (e.metaKey || e.ctrlKey)) location.reload();
 });
 
