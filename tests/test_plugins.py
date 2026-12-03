@@ -187,6 +187,63 @@ def test_reload_runs_teardown_then_loads(tmp_path):
     assert "setup.flag" in listing and "__pycache__" not in listing
 
 
+CORO_TASKS_MAIN = '''\
+"""Plugin returning already-created coroutines from tasks()."""
+import asyncio
+
+from bot.plugin_api import Plugin as BasePlugin
+
+
+class Plugin(BasePlugin):
+    def tasks(self):
+        return [self._tick()]
+
+    async def _tick(self):
+        while True:
+            (self.ctx.dir / "coro.flag").write_text("1")
+            await asyncio.sleep(0.01)
+'''
+
+BAD_TASKS_MAIN = '''\
+"""Plugin whose tasks() yields something that is neither a callable nor a coroutine."""
+from bot.plugin_api import Plugin as BasePlugin
+
+
+class Plugin(BasePlugin):
+    def tasks(self):
+        return [42]
+'''
+
+
+def test_tasks_may_return_bare_coroutines(tmp_path):
+    mgr, _ = make(tmp_path)
+    write_plugin(mgr.root, "coro", main=CORO_TASKS_MAIN)
+    assert "loaded plugin 'coro'" in mgr.load("coro")
+
+    async def drive():
+        mgr.start_all_tasks()
+        await asyncio.sleep(0.05)
+        assert (mgr.root / "coro" / "coro.flag").is_file()
+        assert mgr.loaded["coro"].tasks and mgr.loaded["coro"].tasks[0].done() is False
+        await mgr.stop_all_tasks()
+
+    asyncio.run(drive())
+
+
+def test_bad_task_entry_does_not_break_loading(tmp_path, caplog):
+    mgr, _ = make(tmp_path)
+    write_plugin(mgr.root, "nosy", main=BAD_TASKS_MAIN)
+    assert "loaded plugin 'nosy'" in mgr.load("nosy")
+    with caplog.at_level("ERROR"):
+        async def drive():
+            mgr.start_all_tasks()
+            await asyncio.sleep(0)
+            await mgr.stop_all_tasks()
+        asyncio.run(drive())
+    assert "starting task of plugin" in caplog.text
+    assert mgr.loaded["nosy"].tasks == []
+
+
 def test_tasks_and_on_message_hook(tmp_path):
     mgr, reg = make(tmp_path)
     mgr.create("ticker", {"main.py": TICKER_MAIN})

@@ -55,7 +55,11 @@ class Plugin:
         return []
 
     def tasks(self) -> list:
-        """Async callables started after the gateway is ready (cancelled on unload)."""
+        """Background loops started after the gateway is ready (cancelled on unload).
+
+        Return either async callables (`[self._watch]`) or already-created
+        coroutines (`[self._watch()]`) — both are accepted.
+        """
         return []
 
     def on_message(self, author: str, text: str) -> None:

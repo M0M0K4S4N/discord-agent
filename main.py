@@ -9,10 +9,12 @@ from pathlib import Path
 
 from bot.agent import Agent
 from bot.config import load_config
+from bot.dashboard import Dashboard
 from bot.gateway import AgentBot
 from bot.history import History
 from bot.identity import IdentityStore
 from bot.knowledge import KnowledgeStore
+from bot.livedata import feeds
 from bot.llm import LLMClient
 from bot.mcp_bridge import MCPManager
 from bot.plugins import PluginManager
@@ -75,6 +77,12 @@ def main() -> None:
         plugins = PluginManager(plug_dir, cfg.plugins, registry)
         registry.ctx.plugins = plugins
         n_plugins = len(plugins.discover())
+    dash: Dashboard | None = None
+    n_widgets = 0
+    if cfg.dashboard.enabled:
+        dash = Dashboard.open(cfg.dashboard, cfg.dashboard_db)
+        registry.ctx.dashboard = dash
+        n_widgets = dash.store.count()
     llm = LLMClient(cfg.llm)
     identity = IdentityStore(cfg.identity.system_path, cfg.identity.soul_path)
     stats = Stats(cfg.stats_db if cfg.stats.enabled else None)
@@ -82,6 +90,12 @@ def main() -> None:
     if state_dir is not None:
         state_dir.mkdir(parents=True, exist_ok=True)
     history = History(cfg.config_root / cfg.history.db if cfg.history.enabled else None)
+    if dash is not None:
+        dash.set_live_sources(feeds(
+            started_at=stats.started_at,
+            stats=stats,
+            history_db=cfg.config_root / cfg.history.db if cfg.history.enabled else None,
+            root=cfg.config_root))
     if state_dir is not None and cfg.history.enabled:
         n_hist = history.migrate_json_sessions(state_dir)
         if n_hist:
@@ -90,11 +104,13 @@ def main() -> None:
                   stats=stats, history=history, compression=cfg.compression)
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
+    bot.dashboard = dash
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
     log.info(
-        "starting: %d skills, %d mcp servers, %d plugins, %d knowledge docs, model=%s @ %s",
-        n_skills, len(cfg.mcp_servers), n_plugins, n_docs, cfg.llm.model, cfg.llm.base_url,
+        "starting: %d skills, %d mcp servers, %d plugins, %d knowledge docs, %d dashboard widgets, "
+        "model=%s @ %s",
+        n_skills, len(cfg.mcp_servers), n_plugins, n_docs, n_widgets, cfg.llm.model, cfg.llm.base_url,
     )
     bot.run(cfg.bot_token, log_handler=None)
 

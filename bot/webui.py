@@ -17,6 +17,7 @@ import yaml
 from aiohttp import web
 
 from .config import SLASH_COMMANDS, load_config
+from .dashboard import register_routes
 
 log = logging.getLogger("webui")
 
@@ -208,6 +209,7 @@ textarea#raw { width:100%; max-width:none; min-height:58vh;
   <a data-tab="raw">&#128196; Raw YAML</a>
   <a data-tab="info">&#128202; Status</a>
   <a data-tab="kb">&#128218; Knowledge</a>
+  <a href="/dash">&#9889; Agent dashboard</a>
   <div class="foot">config file<br><code id="cfgpath">?</code></div>
 </aside>
 <main>
@@ -644,10 +646,14 @@ class WebUI:
 
         @web.middleware
         async def auth(request: web.Request, handler):
-            # the page itself stays open so the browser can prompt for the token;
-            # every /api call must present it
-            if token and request.path != "/" and request.headers.get("X-Auth") != token:
-                return web.json_response({"error": "unauthorized"}, status=401)
+            # the pages themselves stay open so the browser can prompt for the token;
+            # every /api call must present it (WebSockets pass it as ?token= since
+            # browser JS cannot set headers on a handshake)
+            open_paths = ("/", "/dash")
+            if token and request.path not in open_paths:
+                given = request.headers.get("X-Auth") or request.query.get("token")
+                if given != token:
+                    return web.json_response({"error": "unauthorized"}, status=401)
             return await handler(request)
 
         app = web.Application(middlewares=[auth], client_max_size=self._upload_cap() * 2)
@@ -662,6 +668,9 @@ class WebUI:
         app.router.add_post("/api/kb/upload", self._kb_upload)
         app.router.add_get("/api/kb/doc", self._kb_doc)
         app.router.add_post("/api/kb/delete", self._kb_delete)
+        dash = getattr(self.gateway, "dashboard", None)
+        if dash is not None:
+            register_routes(app, dash)
         return app
 
     def _upload_cap(self) -> int:

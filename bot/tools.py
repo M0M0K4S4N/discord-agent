@@ -14,6 +14,9 @@ from urllib.parse import unquote, urlparse
 import httpx
 
 from .config import Config
+from .dashboard import (ACCENTS, WIDGET_TYPES, Dashboard, _dash_delete,
+                        _dash_get, _dash_notify, _dash_place, _dash_preview,
+                        _dash_put, _dash_widgets)
 from .knowledge import KnowledgeStore
 from .mcp_bridge import MCPManager
 from .reminders import Reminders
@@ -34,6 +37,7 @@ class ToolContext:
     reminders: Reminders | None = None  # None = reminders disabled
     plugins: PluginManager | None = None  # None = plugins disabled; manager drives add/remove
     knowledge: KnowledgeStore | None = None  # None = knowledge base disabled
+    dashboard: "Dashboard | None" = None  # None = agent dashboard disabled
 
 
 @dataclass(frozen=True)
@@ -525,6 +529,97 @@ class ToolRegistry:
                  "properties": {"name": {"type": "string", "description": "plugin name"}},
                  "required": ["name"], "additionalProperties": False},
                 _plugin_delete))
+        if self.ctx.cfg.dashboard.enabled and self.ctx.dashboard is not None \
+                and getattr(self.ctx.cfg.dashboard, "agent_edit", True):
+            self._add(Tool(
+                "dash_widgets",
+                "List every widget you have built (on the dashboard and in the library) "
+                "with its key. Use the key to edit that exact widget.",
+                {"type": "object", "properties": {}, "additionalProperties": False},
+                _dash_widgets))
+            self._add(Tool(
+                "dash_get",
+                "Read one widget's full definition (type, title, payload, w, accent, live, "
+                "placed) before editing it — pass the key the user gave you.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string",
+                                        "description": "widget key, e.g. cpu-load"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_get))
+            self._add(Tool(
+                "dash_preview",
+                "Get a URL that renders one widget alone and live, for the user to look at "
+                "before it goes on their dashboard.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_preview))
+            self._add(Tool(
+                "dash_place",
+                "Show or hide an existing widget on the user's dashboard. Widgets you build "
+                "stay in the library until the user (or this tool) puts them on the grid.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string"},
+                                "placed": {"type": "boolean",
+                                           "description": "true = show on the dashboard, "
+                                                          "false = hide (keep in library)"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_place))
+            self._add(Tool(
+                "dash_put",
+                "Create or update one dashboard widget (upsert by key — same key = update "
+                "in place, which is how you refresh a value). Types and payloads: "
+                "metric {value,unit,delta,trend}; stats {items:[{label,value,hint}]}; "
+                "bars {items:[{label,value}],max?}; line {series:[numbers],labels?}; "
+                "table {columns,rows}; list {items:[{title,meta,badge}]}; "
+                "progress {items:[{label,value,max}]}; markdown {text}. "
+                "Pass `live` (uptime/tokens/resources/activity) instead of a payload that "
+                "goes stale: the bot recomputes it every few seconds and pushes changes. "
+                "New widgets land in the widget library, not on the dashboard — the user "
+                "picks what to show and how wide; pass place=true to put it on the grid now. "
+                "Same key = edit in place: always pass the key the user named.",
+                {"type": "object",
+                 "properties": {
+                     "key": {"type": "string",
+                             "description": "stable slug, a-z0-9-_ (e.g. cpu-load)"},
+                     "type": {"type": "string", "enum": list(WIDGET_TYPES)},
+                     "title": {"type": "string"},
+                     "subtitle": {"type": "string"},
+                     "payload": {"type": "object",
+                                 "description": "shape depends on type (see description)"},
+                     "w": {"type": "integer", "minimum": 1, "maximum": 12,
+                           "description": "width in a 12-column grid (default 4)"},
+                     "accent": {"type": "string", "enum": list(ACCENTS)},
+                     "live": {"type": "string",
+                              "description": "server-computed feed: uptime, tokens, "
+                                             "resources, activity — omits the need to "
+                                             "refresh the payload yourself"},
+                     "place": {"type": "boolean",
+                               "description": "put it straight on the dashboard grid; "
+                                              "omit to leave it in the library for the "
+                                              "user to pick"},
+                 },
+                 "required": ["key", "type"], "additionalProperties": False},
+                _dash_put))
+            self._add(Tool(
+                "dash_delete",
+                "Remove a widget completely — from the dashboard and from the library — by key.",
+                {"type": "object",
+                 "properties": {"key": {"type": "string"}},
+                 "required": ["key"], "additionalProperties": False},
+                _dash_delete))
+            self._add(Tool(
+                "dash_notify",
+                "Push a real-time notification to the user's dashboard (toast + alerts "
+                "panel). Use it for things worth interrupting for: finished jobs, "
+                "thresholds crossed, errors.",
+                {"type": "object",
+                 "properties": {"title": {"type": "string"},
+                                "body": {"type": "string"},
+                                "level": {"type": "string",
+                                          "enum": ["info", "success", "warn", "error"]}},
+                 "required": ["title"], "additionalProperties": False},
+                _dash_notify))
         for schema, route in self.ctx.mcp.tool_defs():
             name = schema["function"]["name"]
             server, tool_name = route

@@ -210,7 +210,7 @@ class Plugin(BasePlugin):
                            handler=self._run)]   # handler(args, session) -> str
     def setup(self): ...      # once after load; raising fails the load
     def teardown(self): ...   # on unload/reload/shutdown — stop what you started
-    def tasks(self): ...      # async loops, started after READY, cancelled on unload
+    def tasks(self): ...      # async loops ([self._watch] or [self._watch()]), started after READY
     def on_message(self, author, text): ...  # observer for messages the bot answers
 ```
 
@@ -271,6 +271,92 @@ buttons:
 `POST /api/kb/delete`; `/api/status` reports the doc count. Uploads are capped per file by
 `knowledge.max_upload_mb` and by `max_doc_chars` on ingest — docs the agent saves at runtime
 live only in the DB, so back up `state/knowledge.db` to keep them.
+
+## Agent dashboard
+
+A second web surface, separate from the config editor: `/dash` is a cyber-styled wall of
+widgets that **the agent itself maintains** from chat. Nothing is hand-coded per card — the
+model renders data you ask for ("graph tool calls for the week", "watch my disk", "put a
+briefing card up") by calling tools, and every open browser updates instantly over a
+WebSocket.
+
+```yaml
+dashboard:
+  enabled: true
+  db: state/dashboard.db
+  max_widgets: 40
+  notify_keep: 100        # notifications kept for the alerts panel
+  live_refresh_s: 15      # live feeds recompute + push every N seconds (also the page poll)
+  agent_edit: true        # dash_* tools; false = read-only dashboard
+```
+
+Widgets are **structured data, not HTML** — the model picks a type and a payload, the page
+renders it, so an injected string can only ever become text:
+
+| type | payload |
+| --- | --- |
+| `metric` | `{value, unit?, delta?, trend?}` — one big number |
+| `stats` | `{items: [{label, value, hint?}]}` — 2×N label/value grid |
+| `bars` | `{items: [{label, value}], max?}` |
+| `line` | `{series: [numbers], labels?}` — sparkline with area fill |
+| `table` | `{columns: [...], rows: [[...]]}` |
+| `list` | `{items: [{title, meta?, badge?}]}` — checklist / feed |
+| `progress` | `{items: [{label, value, max}]}` |
+| `markdown` | `{text}` — headings, bullets, inline code |
+
+Tools: `dash_put(key, type, title?, payload?, subtitle?, w?, accent?, live?, place?)` (upsert —
+the same key refreshes a card in place), `dash_widgets()`, `dash_get(key)`, `dash_place(key,
+placed)`, `dash_preview(key)`, `dash_delete(key)`, `dash_notify(title, body?, level?)`. Each
+accepts `w` (1-12 grid columns) and `accent` (`cyan`/`magenta`/`lime`/`amber`/`violet`). Invalid
+types and payloads come back as an error string naming the valid options, so the model can fix
+itself in the same turn.
+
+### Widget library
+
+Building a widget no longer paints it on the grid: `dash_put` returns it with `placed=false`
+(it lives in the **widget library**), and the user decides what the dashboard shows. The library
+button in the header lists every widget with its key, a width slider (1-12) and **show / hide**;
+the grid only renders widgets with `placed=1`. `place=true` on `dash_put` skips the wait, and
+`dash_place(key, placed)` moves an existing card on or off the grid without touching its
+definition. Widgets created before the library existed keep `placed=1`, so an upgrade does not
+empty anyone's dashboard.
+
+Every card carries the key the user can quote back ("fix the `cpu-load` widget"), and
+`dash_get(key)` returns the full definition — type, title, payload, width, accent, feed — so an
+edit starts from what is actually stored instead of a guess. `dash_preview(key)` returns
+`/dash?preview=<key>`: the card alone, full width, still updating over the WebSocket, for
+eyeballing before it goes on the wall.
+
+A widget payload is static unless the card names a **live feed** — `dash_put(..., live="resources")`
+leaves `payload` out entirely:
+
+| feed | type | what it shows |
+| --- | --- | --- |
+| `uptime` | `metric` | how long the gateway has been running |
+| `tokens` | `stats` | in/out tokens, LLM calls, messages |
+| `resources` | `progress` | disk, process RAM share, load average |
+| `activity` | `bars` | user messages per day, last 7 days |
+
+The bot recomputes those every `live_refresh_s` and broadcasts only the cards whose numbers
+actually moved, so they animate without anyone calling `dash_put` again (the page flashes the
+card and marks it with a live dot). The browser also keeps a slow HTTP poll as a safety net for
+half-dead WebSockets. Feeds are computed in-process from `bot/livedata.py`
+(`feeds(started_at, stats, history_db, root)`) — add your own by registering a builder with
+`dashboard.set_live_sources({...})`.
+
+`dash_notify` pushes a toast **and** keeps a notification in the alerts panel (`notify_keep`
+ring buffer), so "tell me when it finishes" works without leaving a browser open on the tab.
+Opening the panel acknowledges them server-side (`read_at`), so the unread badge stays gone
+across polls and reloads instead of being resurrected by the next `/api/dash/state`; entries
+stay readable (dimmed, "seen") until **clear** deletes them. The panel closes on `Esc`, on
+the bell again, or on any click outside it.
+
+Endpoints (all under the same `webui.token` auth as the admin page, WebSocket via
+`?token=`): `GET /dash`, `GET /api/dash/state`, `GET /api/dash/ws`,
+`POST /api/dash/widget`, `POST /api/dash/place`, `POST /api/dash/size`,
+`POST /api/dash/delete`, `POST /api/dash/clear`, `POST /api/dash/notify`,
+`POST /api/dash/notes/read`, `POST /api/dash/notes/clear`. The store is `state/dashboard.db` (SQLite, WAL-free, single
+connection in-process) — back it up with the rest of `state/`.
 
 ## Images
 
