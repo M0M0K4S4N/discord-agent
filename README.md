@@ -296,14 +296,21 @@ Optional local config editor (`webui.enabled: true` in config.yaml, default off)
 
 ## Slash commands
 
+Which commands need an admin is configurable via `discord.admin_commands` (default
+`[stats, search, compact, plugins, reload]`); anything in that list requires the caller's
+id in `discord.admin_users`, everything else is open to whoever may talk to the bot.
+The Discord command descriptions pick up the `(admin)` marker when the list changes
+(the list itself applies live on `/reload`, descriptions refresh on restart), and the
+**Config → Discord** card renders the list as checkboxes.
+
 - `/skills` — list installed skills
 - `/tools` — list available tools (🔒 = admin-only)
-- `/stats` — usage since startup: messages, replies, tokens, tool calls (admin)
-- `/search <text>` — full-text search across all channels' history (admin)
-- `/compact` — compress this channel's history into a summary now (admin)
+- `/stats` — usage since startup: messages, replies, tokens, tool calls
+- `/search <text>` — full-text search across all channels' history
+- `/compact` — compress this channel's history into a summary now
 - `/reset` — clear this channel's conversation memory (RAM + `state/` file)
-- `/reload` — re-read config.yaml, skills and MCP servers (admin)
-- `/plugins <list|reload|approve> [name]` — manage plugins (admin)
+- `/reload` — re-read config.yaml, skills and MCP servers
+- `/plugins <list|reload|approve> [name]` — manage plugins
 
 ## Security notes
 

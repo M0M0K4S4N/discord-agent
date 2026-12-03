@@ -23,8 +23,32 @@ class DiscordCfg:
     allow_guilds: list[str] = field(default_factory=list)
     allow_users: list[str] = field(default_factory=list)
     admin_users: list[str] = field(default_factory=list)
+    # slash commands only admin_users may run; see SLASH_COMMANDS for valid names
+    admin_commands: list[str] = field(
+        default_factory=lambda: ["stats", "search", "compact", "plugins", "reload"])
     max_image_mb: int = 8  # larger image attachments are skipped (filename only)
     max_images: int = 3    # images beyond this per message are skipped (filename only)
+
+
+# Every slash command the gateway registers; discord.admin_commands is a subset.
+SLASH_COMMANDS: tuple[str, ...] = (
+    "skills", "tools", "reset", "stats", "search", "compact", "plugins", "reload",
+)
+
+
+def resolve_admin_commands(raw) -> list[str]:
+    """Normalize discord.admin_commands and reject names the bot never registers."""
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        raw = [p for p in raw.replace(",", " ").split() if p]
+    names = [str(c).strip().lower() for c in raw if str(c).strip()]
+    bad = [c for c in names if c not in SLASH_COMMANDS]
+    if bad:
+        raise ValueError(
+            "discord.admin_commands: unknown command(s) " + ", ".join(bad)
+            + "; valid: " + ", ".join(SLASH_COMMANDS))
+    return list(dict.fromkeys(names))
 
 
 @dataclass
@@ -213,10 +237,12 @@ def load_config(path: str | Path) -> Config:
     rem = RemindersCfg(**_pick(RemindersCfg, _section(data, "reminders")))
     plug = PluginsCfg(**_pick(PluginsCfg, _section(data, "plugins")))
     know = KnowledgeCfg(**_pick(KnowledgeCfg, _section(data, "knowledge")))
+    discord = DiscordCfg(**_pick(DiscordCfg, d_data))
+    discord.admin_commands = resolve_admin_commands(discord.admin_commands)
 
     return Config(
         bot_token=token,
-        discord=DiscordCfg(**_pick(DiscordCfg, d_data)),
+        discord=discord,
         llm=LLMCfg(**_pick(LLMCfg, {**l_data, "api_key": api_key})),
         agent=AgentCfg(**_pick(AgentCfg, a_data)),
         tools=ToolsCfg(**_pick(ToolsCfg, t_data)),

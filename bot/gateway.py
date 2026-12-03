@@ -104,6 +104,7 @@ class AgentBot(discord.Client):
         self.catchup = CatchupRunner(self)
         self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
+        self._admin_commands = {str(c).lower() for c in cfg.discord.admin_commands}
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
         self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
 
@@ -168,43 +169,68 @@ class AgentBot(discord.Client):
     def _is_admin(self, user_id: int) -> bool:
         return user_id in self._admin_ids
 
+    def _is_gated(self, command: str) -> bool:
+        """True when `command` is listed in discord.admin_commands."""
+        return command in self._admin_commands
+
+    def _describe(self, base: str, command: str) -> str:
+        """Slash command description, marked when the command needs admin."""
+        return f"{base} (admin)" if self._is_gated(command) else base
+
+    async def _gate(self, command: str, interaction: discord.Interaction) -> bool:
+        """Answer False (after replying) when the caller may not run `command`."""
+        if not self._is_gated(command) or self._is_admin(interaction.user.id):
+            return True
+        await interaction.response.send_message(
+            f"`/{command}` is admin only — add your user id to `discord.admin_users` "
+            "or drop the command from `discord.admin_commands` in config.yaml",
+            ephemeral=True)
+        return False
+
     def _register_commands(self) -> None:
-        @self.tree.command(name="skills", description="List installed skills")
+        @self.tree.command(name="skills",
+                           description=self._describe("List installed skills", "skills"))
         async def skills_cmd(interaction: discord.Interaction):
+            if not await self._gate("skills", interaction):
+                return
             await interaction.response.send_message(
                 self.skills.catalog()[:1800] or "_no skills installed_", ephemeral=True)
 
-        @self.tree.command(name="tools", description="List available tools")
+        @self.tree.command(name="tools",
+                           description=self._describe("List available tools", "tools"))
         async def tools_cmd(interaction: discord.Interaction):
+            if not await self._gate("tools", interaction):
+                return
             lines = [f"- `{t.name}`{' 🔒' if t.admin_only else ''} — {t.description}"
                      for t in self.registry.tools]
             await interaction.response.send_message(
                 ("\n".join(lines) or "_no tools_")[:1800], ephemeral=True)
 
-        @self.tree.command(name="reset", description="Clear this channel's conversation memory")
+        @self.tree.command(name="reset",
+                           description=self._describe("Clear this channel's conversation memory",
+                                                     "reset"))
         async def reset_cmd(interaction: discord.Interaction):
+            if not await self._gate("reset", interaction):
+                return
             self.agent.reset(str(interaction.channel_id))
             await interaction.response.send_message("session cleared ✅", ephemeral=True)
 
-        @self.tree.command(name="stats", description="Usage stats since startup (admin)")
+        @self.tree.command(name="stats",
+                           description=self._describe("Usage stats since startup", "stats"))
         async def stats_cmd(interaction: discord.Interaction):
-            if not self._is_admin(interaction.user.id):
-                await interaction.response.send_message(
-                    "admin only — add your user id to `discord.admin_users` in config.yaml",
-                    ephemeral=True)
+            if not await self._gate("stats", interaction):
                 return
             s = self.agent.stats
             text = (s.render(self.cfg.llm.model, current=str(interaction.channel_id))
                     if s is not None else "_stats disabled_")
             await interaction.response.send_message(text, ephemeral=True)
 
-        @self.tree.command(name="search", description="Search past conversation history (admin)")
+        @self.tree.command(name="search",
+                           description=self._describe("Search past conversation history",
+                                                     "search"))
         @app_commands.describe(query="Text to search for across all channels")
         async def search_cmd(interaction: discord.Interaction, query: str):
-            if not self._is_admin(interaction.user.id):
-                await interaction.response.send_message(
-                    "admin only — add your user id to `discord.admin_users` in config.yaml",
-                    ephemeral=True)
+            if not await self._gate("search", interaction):
                 return
             hist = self.agent.history
             if hist is None:
@@ -221,12 +247,11 @@ class AgentBot(discord.Client):
                 lines.append(f"`#{r['session_key']}` {when} **{r['role']}**: {r['snippet'][:200]}")
             await interaction.followup.send("\n".join(lines)[:1800], ephemeral=True)
 
-        @self.tree.command(name="compact", description="Compress this channel's history into a summary (admin)")
+        @self.tree.command(name="compact",
+                           description=self._describe(
+                               "Compress this channel's history into a summary", "compact"))
         async def compact_cmd(interaction: discord.Interaction):
-            if not self._is_admin(interaction.user.id):
-                await interaction.response.send_message(
-                    "admin only — add your user id to `discord.admin_users` in config.yaml",
-                    ephemeral=True)
+            if not await self._gate("compact", interaction):
                 return
             if self.agent.compression is None:
                 await interaction.response.send_message("_compression disabled_", ephemeral=True)
@@ -235,15 +260,13 @@ class AgentBot(discord.Client):
             text = await self.agent.compact_now(str(interaction.channel_id))
             await interaction.followup.send(text, ephemeral=True)
 
-        @self.tree.command(name="plugins", description="Manage plugins (admin)")
+        @self.tree.command(name="plugins",
+                           description=self._describe("Manage plugins", "plugins"))
         @app_commands.describe(action="list | reload | approve",
                                name="plugin name (for reload/approve)")
         async def plugins_cmd(interaction: discord.Interaction,
                               action: str = "list", name: str = ""):
-            if not self._is_admin(interaction.user.id):
-                await interaction.response.send_message(
-                    "admin only — add your user id to `discord.admin_users` in config.yaml",
-                    ephemeral=True)
+            if not await self._gate("plugins", interaction):
                 return
             plug = self.registry.ctx.plugins
             if plug is None:
@@ -260,12 +283,11 @@ class AgentBot(discord.Client):
                 out = f"unknown action '{action}' (list, reload, approve)"
             await interaction.response.send_message(out[:1800], ephemeral=True)
 
-        @self.tree.command(name="reload", description="Reload config, skills and MCP servers (admin)")
+        @self.tree.command(name="reload",
+                           description=self._describe(
+                               "Reload config, skills and MCP servers", "reload"))
         async def reload_cmd(interaction: discord.Interaction):
-            if not self._is_admin(interaction.user.id):
-                await interaction.response.send_message(
-                    "admin only — add your user id to `discord.admin_users` in config.yaml",
-                    ephemeral=True)
+            if not await self._gate("reload", interaction):
                 return
             await interaction.response.defer(ephemeral=True)
             try:
@@ -279,6 +301,7 @@ class AgentBot(discord.Client):
         self.cfg = cfg  # swap in the new config everywhere it is read live
         self.agent.cfg = cfg.agent  # agent limits (max_tool_iterations etc.) apply without restart
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
+        self._admin_commands = {str(c).lower() for c in cfg.discord.admin_commands}
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
         self._guild_allow = {int(g) for g in cfg.discord.allow_guilds}
         self.skills.dirs = cfg.skills_dirs
