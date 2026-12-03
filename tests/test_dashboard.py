@@ -220,8 +220,15 @@ def test_routes_and_live_push(dash):
             page = await client.get("/dash")
             assert page.status == 200
             html = await page.text()
-            assert "AGENT // DASHBOARD" in html and "api/dash/ws" in html
-            assert "__TOKEN__" not in html and "__REFRESH_S__" not in html
+            assert "AGENT // DASHBOARD" in html
+            assert "/dash/app.js" in html and "/dash/app.css" in html
+            assert "__CSS_V__" not in html and "__JS_V__" not in html
+
+            js = await (await client.get("/dash/app.js?token=tok")).text()
+            assert "api/dash/ws" in js and '"tok"' in js
+            assert "__TOKEN__" not in js and "__REFRESH_S__" not in js
+            css = await client.get("/dash/app.css")
+            assert css.status == 200 and "text/css" in css.headers["Content-Type"]
 
             empty = await (await client.get("/api/dash/state")).json()
             assert empty["widgets"] == [] and empty["max_widgets"] == 40
@@ -259,15 +266,14 @@ def test_routes_and_live_push(dash):
     asyncio.run(drive())
 
 
-def test_inline_js_parses(tmp_path):
-    """The page ships one inline script; a stray quote breaks the whole dashboard."""
-    import re
+def test_client_js_parses(tmp_path):
+    """web/dash.js is the whole client; a stray quote breaks the whole dashboard."""
     import shutil
     import subprocess
 
-    from bot.dashboard import PAGE
+    from bot.dashboard import JS_SRC
 
-    js = re.findall(r"<script>(.*?)</script>", PAGE, re.S)[0]
+    js = JS_SRC.replace("__TOKEN__", '""').replace("__REFRESH_S__", "15")
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
@@ -298,10 +304,10 @@ def test_page_renders_widgets_from_the_store(dash):
 
 
 def test_page_dismisses_the_panel_on_outside_click(tmp_path):
-    from bot.dashboard import PAGE
-    assert "document.addEventListener('click'" in PAGE
-    assert "panel.contains(e.target)" in PAGE       # clicks inside keep it open
-    assert "bell.contains(e.target)" in PAGE        # clicks on the bell still toggle
+    from bot.dashboard import JS_SRC
+    assert "document.addEventListener('click'" in JS_SRC
+    assert "panel.contains(e.target)" in JS_SRC       # clicks inside keep it open
+    assert "bell.contains(e.target)" in JS_SRC        # clicks on the bell still toggle
 
 
 # ---------- notification read state ----------
@@ -613,9 +619,10 @@ def test_preview_tool_and_helper(tmp_path):
 
 
 def test_page_ships_the_library_preview_and_the_preview_mode():
-    from bot.dashboard import PAGE
-    assert "/api/dash/place" in PAGE and "/api/dash/size" in PAGE
-    assert "widget library" in PAGE and 'data-act="toggle"' in PAGE
-    assert "URLSearchParams(location.search).get('preview')" in PAGE
-    assert "?preview=" in PAGE
-    assert "function renderLib" in PAGE
+    from bot.dashboard import JS_SRC, PAGE
+    assert "/api/dash/place" in JS_SRC and "/api/dash/size" in JS_SRC
+    assert "widget library" in PAGE and 'data-act="toggle"' in JS_SRC
+    assert "URLSearchParams(location.search).get('preview')" in JS_SRC
+    assert "?preview=" in JS_SRC
+    assert "function renderLib" in JS_SRC
+    assert "/dash/app.css" in PAGE and "/dash/app.js" in PAGE

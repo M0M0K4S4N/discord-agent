@@ -1,0 +1,269 @@
+/* Tailwind source for the agent dashboard.
+ *
+ * Build:  ./web/build.sh   (or npx --yes @tailwindcss/cli@4 -i web/src.css -o web/dash.css --minify)
+ * Output `web/dash.css` is committed, so running the bot never needs node.
+ *
+ * Base = Tailwind (theme tokens + utilities in the markup). The neon chrome that
+ * utilities cannot express — corner brackets, scanlines, glitch title, accent
+ * inheritance through currentColor — lives in @layer components next to the rest.
+ */
+@import "tailwindcss";
+@source "./dash.html";
+@source "./dash.js";
+
+@theme {
+  --color-bg: #04060c;
+  --color-panel: #080d18;
+  --color-panel2: #0b1220;
+  --color-line: #152238;
+  --color-ink: #d7e6ff;
+  --color-muted: #6d80a3;
+  --color-cyan: #22e6ff;
+  --color-magenta: #ff2bd6;
+  --color-lime: #8bff5a;
+  --color-amber: #ffc247;
+  --color-violet: #a97bff;
+  --color-danger: #ff4d6d;
+
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html, body { @apply min-h-full bg-bg text-ink; }
+
+  body {
+    font-family: var(--font-mono);
+    background-image:
+      radial-gradient(1200px 600px at 15% -10%, rgba(34, 230, 255, .10), transparent 60%),
+      radial-gradient(900px 500px at 95% 0%, rgba(255, 43, 214, .10), transparent 55%),
+      linear-gradient(rgba(34, 230, 255, .045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(34, 230, 255, .045) 1px, transparent 1px);
+    background-size: auto, auto, 44px 44px, 44px 44px;
+    background-attachment: fixed;
+  }
+
+  /* CRT scanlines: one fixed overlay, never blocking the pointer. */
+  body::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 60;
+    background: repeating-linear-gradient(0deg, rgba(0, 0, 0, .24) 0 1px, transparent 1px 3px);
+    opacity: .35;
+    mix-blend-mode: overlay;
+  }
+
+  a { @apply text-cyan; }
+
+  /* Scrollbars follow the theme: the OS default paints a white track right in the
+     middle of a black page and reads as a rendering bug. */
+  * { scrollbar-width: thin; scrollbar-color: #1d2b45 transparent; }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #1d2b45; border-radius: 6px; }
+  ::-webkit-scrollbar-thumb:hover { background: #2b3d5c; }
+
+  button {
+    font: inherit;
+    @apply text-[11px] uppercase tracking-[1.5px] rounded cursor-pointer border border-line
+           bg-transparent text-ink px-3 py-[7px] transition-[color,border-color,box-shadow];
+  }
+  button:hover { @apply border-cyan text-cyan shadow-[0_0_14px_rgba(34,230,255,.25)]; }
+}
+
+@layer components {
+  /* ---------- header ---------- */
+  .glitch { @apply relative m-0 text-xl uppercase tracking-[4px] text-[#eaf6ff] shadow-none; }
+  .glitch { text-shadow: 0 0 18px rgba(34, 230, 255, .55); }
+  .glitch span { @apply text-magenta; text-shadow: 0 0 18px rgba(255, 43, 214, .6); }
+  .glitch::before, .glitch::after {
+    content: attr(data-t);
+    position: absolute;
+    left: 0;
+    top: 0;
+    opacity: .6;
+    clip-path: inset(0 0 55% 0);
+  }
+  .glitch::before { color: var(--color-cyan); transform: translateX(2px); animation: gl1 6s infinite steps(2); }
+  .glitch::after {
+    color: var(--color-magenta);
+    clip-path: inset(52% 0 0 0);
+    transform: translateX(-2px);
+    animation: gl2 7s infinite steps(2);
+  }
+  @keyframes gl1 { 0%, 92%, 100% { opacity: 0 } 93% { opacity: .7; transform: translateX(-3px) } 96% { opacity: .4; transform: translateX(3px) } }
+  @keyframes gl2 { 0%, 88%, 100% { opacity: 0 } 89% { opacity: .6; transform: translateX(3px) } 94% { opacity: .5; transform: translateX(-3px) } }
+
+  .chip { @apply flex items-center gap-2 text-[11px] uppercase tracking-[1.5px] text-muted
+                border border-line bg-panel/70 px-[11px] py-[7px] rounded; }
+  .chip b { @apply font-semibold text-ink; }
+
+  .dot { @apply size-2 rounded-full bg-lime; box-shadow: 0 0 10px var(--color-lime); animation: pulse 1.8s infinite; }
+  .dot.off { @apply bg-danger; box-shadow: 0 0 10px var(--color-danger); animation: none; }
+  @keyframes pulse { 0%, 100% { opacity: 1 } 50% { opacity: .25 } }
+
+  .bell { @apply relative; }
+  .bell .n {
+    @apply absolute -top-1.5 -right-1.5 hidden min-w-[17px] h-[17px] items-center justify-center
+           rounded-[9px] bg-magenta px-1 text-[10px] text-[#08000a];
+    box-shadow: 0 0 12px var(--color-magenta);
+  }
+  .bell .n.on { @apply flex; }
+
+  /* ---------- widget cards ---------- */
+  .card {
+    @apply relative overflow-hidden rounded-md border border-line px-4 pt-[15px] pb-[17px]
+           transition-[border-color,box-shadow,transform];
+    background: linear-gradient(160deg, rgba(11, 18, 32, .96), rgba(6, 10, 18, .96));
+  }
+  .card:hover { @apply -translate-y-0.5 border-current; box-shadow: 0 12px 34px rgba(0, 0, 0, .55); }
+  /* one card alone (preview): always the full width, at every breakpoint */
+  .solo-card { @apply col-span-2 md:col-span-12; }
+  /* corner brackets, drawn by the pseudo elements */
+  .card::before, .card::after {
+    content: "";
+    @apply absolute size-3 border border-current opacity-55;
+  }
+  .card::before { @apply top-1.5 left-1.5 border-r-0 border-b-0; }
+  .card::after { @apply bottom-1.5 right-1.5 border-l-0 border-t-0; }
+
+  .card.cyan { @apply text-cyan; }
+  .card.magenta { @apply text-magenta; }
+  .card.lime { @apply text-lime; }
+  .card.amber { @apply text-amber; }
+  .card.violet { @apply text-violet; }
+
+  .card .bar { @apply absolute left-0 top-0 bottom-0 w-0.5 bg-current; box-shadow: 0 0 16px currentColor; }
+  .card h2 { @apply m-0 mb-0.5 text-[12px] uppercase tracking-[2px] text-current; }
+  .card .sub { @apply mb-3 min-h-[13px] text-[10.5px] tracking-[.6px] text-muted; }
+  .card .body { @apply text-[12.5px] text-ink; }
+  .card .badge-time { @apply absolute right-3 top-3 text-[9.5px] tracking-[.5px] text-muted; }
+  .card .lv {
+    @apply ml-2 inline-block size-1.5 rounded-full bg-current align-middle;
+    box-shadow: 0 0 8px currentColor;
+    animation: pulse 2s infinite;
+  }
+  .card.flash { animation: flash .8s ease-out; }
+  @keyframes flash {
+    0% { box-shadow: inset 0 0 0 1px currentColor, 0 0 22px -6px currentColor }
+    100% { box-shadow: none }
+  }
+
+  /* ---------- widget bodies ---------- */
+  .metric { @apply text-[38px] font-semibold leading-none tracking-[-1px] text-white; text-shadow: 0 0 22px currentColor; }
+  .metric .u { @apply ml-1 text-[15px] tracking-normal text-muted; }
+  .delta { @apply mt-2 text-[11.5px] tracking-[1px]; }
+  .delta.up { @apply text-lime; }
+  .delta.down { @apply text-danger; }
+
+  .stats { @apply grid grid-cols-2 gap-x-3.5 gap-y-[9px]; }
+  .stats .it { @apply border-l-2 border-current pl-2; }
+  .stats .l { @apply text-[9.5px] uppercase tracking-[1.2px] text-muted; }
+  .stats .v { @apply text-base text-white; }
+
+  .bars { @apply mt-1 flex h-24 items-end gap-2; }
+  .bars .b { @apply flex h-full flex-1 flex-col justify-end gap-[5px]; }
+  .bars .fill { @apply min-h-0.5 rounded-t-sm bg-current opacity-85 transition-[height] duration-[450ms]; box-shadow: 0 0 12px currentColor; }
+  .bars .bl { @apply text-center text-[9px] tracking-[.5px] text-muted; }
+  .bars .bv { @apply text-center text-[9px] text-ink; }
+
+  .card table { @apply w-full border-collapse text-[11.5px]; }
+  .card th { @apply border-b border-line px-1.5 py-1 text-left text-[9.5px] font-medium uppercase tracking-[1.2px] text-muted; }
+  .card td { @apply border-b border-line/55 px-1.5 py-[5px]; }
+  .card tr:last-child td { @apply border-b-0; }
+
+  ul.li { @apply m-0 flex list-none flex-col gap-[7px] p-0; }
+  ul.li li { @apply flex items-baseline gap-2 text-[12px]; }
+  ul.li .t { @apply flex-1; }
+  ul.li .m { @apply text-[10px] tracking-[.5px] text-muted; }
+  ul.li .bg { @apply rounded-[9px] border border-current px-1.5 py-px text-[9px]; }
+
+  .prog { @apply mb-[9px]; }
+  .prog .lab { @apply mb-1 flex justify-between text-[10px] tracking-[1px] text-muted; }
+  .prog .lab b { @apply font-medium text-ink; }
+  .prog .track { @apply h-1.5 overflow-hidden rounded-[3px] bg-line/90; }
+  .prog .fill { @apply h-full bg-current transition-[width] duration-500; box-shadow: 0 0 12px currentColor; }
+
+  .md { @apply text-[12px] leading-relaxed text-[#c8d8f0]; }
+  .md h1, .md h2, .md h3 { @apply m-0 mb-1.5 text-[13px] tracking-[1px] text-current; }
+  .md p { @apply m-0 mb-1.5; }
+  .md code { @apply text-amber; }
+  .md ul { @apply m-0 pl-4; }
+
+  .card svg.spark { @apply block h-24 w-full overflow-visible; }
+
+  /* ---------- empty state ---------- */
+  .empty {
+    @apply col-span-2 rounded-md border border-dashed border-line px-5 py-[60px]
+           text-center text-[12px] uppercase tracking-[1.5px] text-muted md:col-span-12;
+  }
+  .empty b { @apply mb-2 block text-[13px] tracking-[2px] text-ink; }
+
+  /* ---------- side panels ---------- */
+  .aside {
+    @apply fixed right-[18px] top-[18px] z-[70] max-h-[70vh] w-[330px] overflow-auto rounded-md
+           border border-line px-[15px] py-3.5
+           max-md:left-3 max-md:right-3 max-md:w-auto;
+    background: rgba(6, 10, 18, .97);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, .7);
+  }
+  .aside h3 { @apply m-0 mb-2.5 text-[11px] uppercase tracking-[2px] text-cyan; }
+  .aside .nt { @apply mb-[11px] border-l-2 border-cyan pb-0 pl-[9px] pr-0 pt-0; }
+  .aside .nt.success { @apply border-lime; }
+  .aside .nt.warn { @apply border-amber; }
+  .aside .nt.error { @apply border-danger; }
+  .aside .nt .t { @apply text-[12px] text-white; }
+  .aside .nt .b { @apply mt-0.5 text-[11px] text-muted; }
+  .aside .nt .ts { @apply mt-[3px] text-[9px] tracking-[.5px] text-[#40507a]; }
+  .aside .nt.read { @apply opacity-45; }
+  .aside .nt.read .t { @apply text-[#9fb0d0]; }
+
+  #nact { @apply float-right hidden gap-1.5; }
+  #nact.on { @apply inline-flex; }
+  #nact button { @apply rounded-sm border border-[#2a3a5c] bg-transparent px-1.5 py-px text-[9px] tracking-[.8px] text-[#7d8fb5]; }
+  #nact button:hover { @apply border-cyan text-cyan; }
+
+  /* ---------- widget library ---------- */
+  #lib { @apply top-[66px] w-[380px] max-h-[76vh]; }
+  #lib h3 { @apply text-amber; }
+  body.preview #libbtn, body.preview #bellbtn { display: none; }
+
+  .lr { @apply mb-[9px] rounded border border-line bg-panel2/60 px-2.5 py-[9px]; }
+  .lr.draft { @apply border-dashed; }
+  .lrt { @apply mb-[7px] flex items-baseline gap-2; }
+  .lrt b { @apply text-[12px] font-semibold text-white; }
+  .lrt code { @apply text-[9.5px] tracking-[.4px] text-muted; }
+  .lrc { @apply mb-[7px] flex items-center gap-2; }
+  .lrc .st { @apply min-w-[74px] text-[9px] uppercase tracking-[1px] text-muted; }
+  .lr:not(.draft) .lrc .st { @apply text-lime; }
+  .lrc input[type=range] { @apply h-[3px] flex-1 cursor-pointer accent-cyan; }
+  .lrc .wv { @apply min-w-4 text-right text-[10px] text-cyan; }
+  .lrb { @apply flex items-center gap-2.5; }
+  .lrb button { @apply px-2 py-[3px] text-[9px] tracking-[1px]; }
+  .lrb a { @apply text-[9.5px] uppercase tracking-[.8px]; }
+
+  /* ---------- preview bar ---------- */
+  #grid.solo { @apply mx-auto max-w-5xl; }
+  .pbar {
+    @apply mt-3.5 hidden rounded border border-dashed border-line px-3 py-[9px]
+           text-[10.5px] uppercase tracking-[1px] text-muted;
+  }
+  .pbar.on { @apply block; }
+
+  /* ---------- toasts ---------- */
+  .toasts { @apply fixed bottom-[18px] right-[18px] z-[80] flex flex-col gap-[9px]; width: min(360px, calc(100vw - 36px)); }
+
+  .toast {
+    @apply rounded border border-cyan px-[13px] py-[11px];
+    background: rgba(6, 10, 18, .98);
+    box-shadow: 0 0 26px rgba(34, 230, 255, .28);
+    animation: in .25s ease-out;
+  }
+  .toast.success { @apply border-lime; box-shadow: 0 0 26px rgba(139, 255, 90, .25); }
+  .toast.warn { @apply border-amber; box-shadow: 0 0 26px rgba(255, 194, 71, .25); }
+  .toast.error { @apply border-danger; box-shadow: 0 0 26px rgba(255, 77, 109, .3); }
+  .toast .t { @apply text-[12px] tracking-[.6px] text-white; }
+  .toast .b { @apply mt-[3px] text-[11px] leading-relaxed text-muted; }
+  @keyframes in { from { opacity: 0; transform: translateX(24px) } to { opacity: 1; transform: none } }
+}
