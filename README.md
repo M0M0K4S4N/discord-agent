@@ -55,6 +55,11 @@ mcp:
     filesystem:
       command: npx
       args: ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+    agent-browser:             # real browser control (core profile keeps the context small)
+      command: agent-browser
+      args: [mcp, --tools, core]
+      env:
+        AGENT_BROWSER_SESSION: yume  # isolated session; omit to share the default one
     remote:
       url: https://example.com/mcp
 ```
