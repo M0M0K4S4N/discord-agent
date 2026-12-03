@@ -6,7 +6,7 @@ let TOKEN = (() => {
   return fromUrl || saved;
 })();
 const REFRESH_S = __REFRESH_S__;
-let widgets = new Map(), notes = [], unread = 0, ws = null, retry = 0;
+let widgets = new Map(), notes = [], unread = 0, ws = null, retry = 0, schedules = [];
 
 // Width = grid columns out of 12. Literal class names so Tailwind can see them:
 // a template string like `lg:col-span-${w}` would be purged at build time.
@@ -112,6 +112,30 @@ function body(w){
           <div class="track"><div class="fill" style="width:${pct}%"></div></div></div>`;}).join('');
     case 'markdown':
       return `<div class="md">${md(p.text||'')}</div>`;
+    case 'gauge': {
+      const max = p.max || 100, pct = Math.max(0, Math.min(1, (p.value||0)/max));
+      const R = 40, C = 2*Math.PI*R, ARC = C*0.75;
+      return `<svg class="gauge" viewBox="0 0 100 100">
+        <circle class="gt" cx="50" cy="50" r="${R}" stroke-dasharray="${ARC} ${C}"
+          transform="rotate(135 50 50)"></circle>
+        <circle class="gv" cx="50" cy="50" r="${R}" stroke-dasharray="${(ARC*pct).toFixed(1)} ${C}"
+          transform="rotate(135 50 50)"></circle>
+        <text class="gnum" x="50" y="54">${esc(p.value)}<tspan class="gu">${esc(p.unit||'')}</tspan></text>
+        <text class="glab" x="50" y="70">${esc(p.label||'')}</text></svg>`;
+    }
+    case 'heatmap': {
+      const vals = p.values||[], mx = Math.max(...vals, 1), cols = p.cols||7;
+      return `<div class="heat" style="grid-template-columns:repeat(${cols},1fr)">`
+        + vals.map(v=>`<i style="opacity:${(0.1+0.9*Math.min(1,v/mx)).toFixed(2)}" title="${esc(v)}"></i>`).join('')
+        + `</div>`;
+    }
+    case 'timeline':
+      return `<ul class="tl">${(p.items||[]).map(i=>
+        `<li><span class="tt">${esc(i.time)}</span><div class="tb"><b>${esc(i.title)}</b>`
+        + (i.note?`<span>${esc(i.note)}</span>`:'') + '</div></li>').join('')}</ul>`;
+    case 'code':
+      return `<pre class="code">${p.lang?`<span class="lang">${esc(p.lang)}</span>`:''}`
+        + `<code>${esc(p.text)}</code></pre>`;
     default:
       return `<div class="md">unknown widget type ${esc(w.type)}</div>`;
   }
@@ -168,6 +192,7 @@ function updateFoot(){
   const shown = [...widgets.values()].filter(w=>w.placed).length;
   document.getElementById('foot').textContent =
     `// ${new Date().toLocaleTimeString()} · ${shown}/${widgets.size} widgets shown · `
+    + `${schedules.filter(s=>s.enabled).length} scheduled · `
     + `ws ${ws && !ws.__closed ? 'link' : 'poll'}`;
 }
 
@@ -190,6 +215,87 @@ function renderLib(){
            rel="noopener">preview ↗</a></div>
     </div>`).join('')
     : '<div class="b text-[#4d5c7d]">nothing built yet — ask the agent for a widget</div>';
+}
+
+// ---------- schedules ----------
+const DAYS = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];
+
+function ruleText(s){
+  const r = s.rule || {};
+  if (s.kind === 'daily') return `daily ${r.at||''}`;
+  if (s.kind === 'weekly') return `${(r.days||[]).map(d=>DAYS[d]).join(' ')} ${r.at||''}`.trim();
+  if (s.kind === 'interval') return `every ${r.every_min}m`;
+  return 'once';
+}
+function rel(ts){
+  const d = Math.round(ts - Date.now()/1000);
+  const abs = Math.abs(d), unit = abs < 90 ? [Math.round(abs/60)||1,'m'] : abs < 5400 ? [Math.round(abs/60),'m']
+    : abs < 172800 ? [Math.round(abs/3600),'h'] : [Math.round(abs/86400),'d'];
+  return d >= 0 ? `in ${unit[0]}${unit[1]}` : `${unit[0]}${unit[1]} ago`;
+}
+
+function renderSchedules(){
+  const active = schedules.filter(s=>s.enabled).length;
+  const n = document.getElementById('schedn');
+  n.textContent = schedules.length;
+  n.classList.toggle('on', schedules.length > 0);
+  document.getElementById('schedct').textContent = schedules.length
+    ? `${active} active / ${schedules.length}` : '';
+  document.getElementById('schedlist').innerHTML = schedules.length ? schedules.map(s=>`
+    <div class="sr${s.enabled?'':' paused'}" data-id="${esc(s.id)}">
+      <div class="srt"><b>${esc(s.text)}</b><code>#${esc(s.id)}</code></div>
+      <div class="srm"><span class="tag">${esc(ruleText(s))}</span>
+        <span class="tag ${s.action==='agent'?'ag':''}">${esc(s.action)}</span>
+        <span class="nx">${s.enabled?esc(rel(s.due)):'paused'}</span>
+        <span class="ch">ch ${esc(s.channel_id)}</span>
+        ${s.fires?`<span class="ch">fired ${s.fires}x</span>`:''}</div>
+      <div class="srb"><button data-act="toggle">${s.enabled?'pause':'resume'}</button>
+        <button data-act="del" class="danger">cancel</button></div>
+    </div>`).join('')
+    : '<div class="b text-[#4d5c7d]">nothing scheduled — press + new to add one</div>';
+}
+
+async function post(path, data){
+  const r = await api(path, {method:'POST', body: JSON.stringify(data)});
+  const j = await r.json().catch(()=>({}));
+  if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+
+function formKind(){
+  const kind = document.getElementById('sf-kind').value;
+  document.querySelectorAll('.sf-once').forEach(el=>el.classList.toggle('hidden', kind!=='once'));
+  document.querySelectorAll('.sf-at').forEach(el=>el.classList.toggle('hidden', !(kind==='daily'||kind==='weekly')));
+  document.querySelectorAll('.sf-week').forEach(el=>el.classList.toggle('hidden', kind!=='weekly'));
+  document.querySelectorAll('.sf-every').forEach(el=>el.classList.toggle('hidden', kind!=='interval'));
+}
+
+async function submitSchedule(e){
+  e.preventDefault();
+  const err = document.getElementById('sf-err');
+  err.textContent = '';
+  const kind = document.getElementById('sf-kind').value;
+  const body = {
+    text: document.getElementById('sf-text').value.trim(),
+    action: document.getElementById('sf-action').value,
+    kind,
+    channel_id: document.getElementById('sf-ch').value.trim(),
+  };
+  if (kind === 'once') body.due = document.getElementById('sf-due').value;
+  if (kind === 'daily' || kind === 'weekly') body.rule = {at: document.getElementById('sf-at').value};
+  if (kind === 'weekly'){
+    body.rule.days = [...document.querySelectorAll('#sf-days input:checked')].map(x=>+x.value);
+  }
+  if (kind === 'interval') body.rule = {every_min: +document.getElementById('sf-every').value};
+  if (!body.text){ err.textContent = 'say what to do first'; return; }
+  if (!/^\d+$/.test(body.channel_id)){ err.textContent = 'channel id must be numeric'; return; }
+  try {
+    await post('/api/dash/schedule/add', body);
+    localStorage.setItem('dash_channel', body.channel_id);
+    document.getElementById('sf-text').value = '';
+    document.getElementById('schedform').classList.add('hidden');
+    toast({level:'success', title:'scheduled', body:`${ruleText({kind, rule:body.rule})} · ${body.action}`});
+  } catch(ex){ err.textContent = String(ex.message||ex); }
 }
 
 async function setPlaced(key, placed){
@@ -272,7 +378,8 @@ function applyState(s){
   widgets = new Map((s.widgets||[]).map(w=>[w.key, w]));
   notes = (s.notifications||[]).slice();
   unread = (s.unread !== undefined) ? s.unread : notes.filter(x=>!x.read_at).length;
-  render(); renderNotes(); renderLib();
+  schedules = (s.schedules||[]).slice();
+  render(); renderNotes(); renderLib(); renderSchedules();
 }
 
 function upsert(w){
@@ -301,6 +408,7 @@ function connect(){
     else if (m.type === 'widget') upsert(m.widget);
     else if (m.type === 'remove'){ widgets.delete(m.key); render(); renderLib(); }
     else if (m.type === 'notify') pushNote(m.notification, true);
+    else if (m.type === 'schedules'){ schedules = (m.schedules||[]).slice(); renderSchedules(); updateFoot(); }
     else if (m.type === 'notes'){
       if (m.cleared) notes = [];
       else notes.forEach(x=>x.read_at = x.read_at || new Date().toISOString());
@@ -346,6 +454,38 @@ document.getElementById('liblist').addEventListener('input', e => {
   row.querySelector('.wv').textContent = e.target.value;
   setSize(row.dataset.key, +e.target.value);
 });
+document.getElementById('schedbtn').onclick = () => {
+  const box = document.getElementById('sched');
+  setOpen(document.getElementById('panel'), false);
+  setOpen(document.getElementById('lib'), false);
+  setOpen(box, !isOpen(box));
+};
+document.getElementById('schedadd').onclick = () => {
+  const f = document.getElementById('schedform');
+  setOpen(f, !isOpen(f));
+  if (isOpen(f) && !document.getElementById('sf-due').value){
+    const d = new Date(Date.now() + 10*60000 - new Date().getTimezoneOffset()*60000);
+    document.getElementById('sf-due').value = d.toISOString().slice(0,16);
+  }
+};
+document.getElementById('sf-kind').addEventListener('change', formKind);
+document.getElementById('schedform').addEventListener('submit', submitSchedule);
+// Schedule rows are rebuilt on every push, so clicks are delegated.
+document.getElementById('schedlist').addEventListener('click', async e => {
+  const btn = e.target.closest('button[data-act]');
+  if (!btn) return;
+  const id = btn.closest('.sr').dataset.id;
+  const s = schedules.find(x=>x.id===id);
+  if (!s) return;
+  try {
+    if (btn.dataset.act === 'del'){
+      await post('/api/dash/schedule/cancel', {id});
+      toast({level:'warn', title:`cancelled #${id}`, body:s.text});
+    } else {
+      await post('/api/dash/schedule/toggle', {id, enabled: !s.enabled});
+    }
+  } catch(ex){ toast({level:'warn', title:`schedule ${id}`, body:String(ex.message||ex)}); }
+});
 document.getElementById('nread').onclick = markRead;
 document.getElementById('nclear').onclick = clearNotes;
 // Clicking anywhere outside the alert panel dismisses it (the bell keeps its toggle:
@@ -359,11 +499,16 @@ document.addEventListener('click', e => {
   if (isOpen(lib) && !lib.contains(e.target) && !libbtn.contains(e.target)){
     setOpen(lib, false);
   }
+  const sc = document.getElementById('sched'), scbtn = document.getElementById('schedbtn');
+  if (isOpen(sc) && !sc.contains(e.target) && !scbtn.contains(e.target)){
+    setOpen(sc, false);
+  }
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape'){
     setOpen(document.getElementById('panel'), false);
     setOpen(document.getElementById('lib'), false);
+    setOpen(document.getElementById('sched'), false);
   }
   if (e.key === 'r' && (e.metaKey || e.ctrlKey)) location.reload();
 });
@@ -372,3 +517,6 @@ poll(); connect();
 // Always keep a slow HTTP poll running: a WebSocket can go half-dead (sleep, proxy)
 // without firing onclose, and then the page would look frozen while claiming "live".
 setInterval(poll, Math.max(10, REFRESH_S) * 1000);
+// Relative times ("in 3h") drift; refresh them once a minute without a round-trip.
+setInterval(renderSchedules, 60000);
+document.getElementById('sf-ch').value = localStorage.getItem('dash_channel') || '';

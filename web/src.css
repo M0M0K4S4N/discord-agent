@@ -193,6 +193,40 @@
 
   .card svg.spark { @apply block h-24 w-full overflow-visible; }
 
+  .gauge { @apply mx-auto block h-[132px] w-full max-w-[190px] overflow-visible; }
+  .gauge .gt { fill: none; stroke: #152238; stroke-width: 8; stroke-linecap: round; }
+  .gauge .gv { fill: none; stroke: currentColor; stroke-width: 8; stroke-linecap: round;
+               filter: drop-shadow(0 0 6px currentColor); transition: stroke-dasharray .5s; }
+  .gauge .gnum { fill: currentColor; font-size: 17px; font-weight: 600; text-anchor: middle; }
+  .gauge .gu { font-size: 9px; fill: #6d80a3; }
+  .gauge .glab { fill: #6d80a3; font-size: 6.5px; letter-spacing: 1px; text-anchor: middle;
+                 text-transform: uppercase; }
+
+  .heat { @apply grid gap-[3px]; }
+  .heat i { @apply block aspect-square rounded-[2px] bg-current; }
+
+  ul.tl { @apply m-0 flex list-none flex-col p-0; }
+  ul.tl li { @apply relative grid grid-cols-[46px_1fr] gap-2.5 pb-2.5 pl-3.5; }
+  ul.tl li::before {
+    content: ""; @apply absolute left-0 top-[5px] size-1.5 rounded-full bg-current;
+    box-shadow: 0 0 8px currentColor;
+  }
+  ul.tl li:not(:last-child)::after {
+    content: ""; @apply absolute bottom-0 left-[2.5px] top-3 w-px bg-line;
+  }
+  ul.tl .tt { @apply text-[9.5px] tracking-[.6px] text-muted; }
+  ul.tl .tb b { @apply block text-[11.5px] font-medium text-ink; }
+  ul.tl .tb span { @apply text-[10.5px] text-muted; }
+
+  pre.code {
+    @apply relative m-0 overflow-auto whitespace-pre-wrap rounded border border-line p-2
+           text-[10.5px] leading-[1.55] [overflow-wrap:anywhere];
+    background: #04070e; color: #b9cdf0;
+  }
+  pre.code .lang {
+    @apply absolute right-1.5 top-1 text-[8px] uppercase tracking-[1px] text-[#40507a];
+  }
+
   /* ---------- empty state ---------- */
   .empty {
     @apply col-span-2 rounded-md border border-dashed border-line px-5 py-[60px]
@@ -227,7 +261,7 @@
   /* ---------- widget library ---------- */
   #lib { @apply top-[66px] w-[380px] max-h-[76vh]; }
   #lib h3 { @apply text-amber; }
-  body.preview #libbtn, body.preview #bellbtn { display: none; }
+  body.preview #libbtn, body.preview #bellbtn, body.preview #schedbtn { display: none; }
 
   .lr { @apply mb-[9px] rounded border border-line bg-panel2/60 px-2.5 py-[9px]; }
   .lr.draft { @apply border-dashed; }
@@ -242,6 +276,41 @@
   .lrb { @apply flex items-center gap-2.5; }
   .lrb button { @apply px-2 py-[3px] text-[9px] tracking-[1px]; }
   .lrb a { @apply text-[9.5px] uppercase tracking-[.8px]; }
+
+  /* ---------- schedules ---------- */
+  #sched { @apply top-[66px] w-[400px] max-h-[80vh]; }
+  #sched h3 { @apply text-magenta; }
+  #schedct { @apply ml-2 text-[9px] normal-case tracking-[.8px] text-muted; }
+
+  .sr { @apply mb-[9px] rounded border border-line bg-panel2/60 px-2.5 py-2; }
+  .sr.paused { @apply border-dashed opacity-60; }
+  .srt { @apply mb-1 flex items-baseline gap-2; }
+  .srt b { @apply flex-1 text-[11.5px] font-semibold text-white; }
+  .srt code { @apply text-[9px] tracking-[.4px] text-muted; }
+  .srm { @apply mb-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[9.5px] text-muted; }
+  .srm .tag { @apply rounded-[2px] border border-[#2a3a5c] px-1 py-px uppercase tracking-[.8px] text-[#8fa2c8]; }
+  .srm .tag.ag { @apply border-violet text-violet; }
+  .srm .nx { @apply text-cyan; }
+  .srb { @apply flex gap-2; }
+  .srb button { @apply px-2 py-[3px] text-[9px] tracking-[1px]; }
+  .srb button.danger:hover { @apply border-danger text-danger; }
+
+  .sf { @apply mt-2 border-t border-line pt-2.5; }
+  .sf label { @apply mb-1.5 block text-[9.5px] uppercase tracking-[1px] text-muted; }
+  .sf input, .sf select {
+    @apply mt-1 block w-full rounded-sm border border-[#22314e] bg-[#04070e] px-1.5 py-1
+           text-[11.5px] text-ink outline-none;
+  }
+  .sf input:focus, .sf select:focus { @apply border-cyan; }
+  .sf .sfrow { @apply flex gap-2; }
+  .sf .sfrow label { @apply flex-1; }
+  .sf-week { @apply mb-1.5 flex flex-wrap gap-x-2 gap-y-1 text-[9.5px] text-muted; }
+  .sf-week label { @apply mb-0 flex items-center gap-1 uppercase tracking-[.6px]; }
+  .sf-week input { @apply mt-0 w-auto accent-magenta; }
+  .sfact { @apply mt-2 flex items-center gap-2.5; }
+  .sfact button { @apply border-magenta px-2.5 py-1 text-[10px] tracking-[1px] text-magenta; }
+  .sfact button:hover { @apply bg-magenta/10; }
+  #sf-err { @apply text-[10px] text-danger; }
 
   /* ---------- preview bar ---------- */
   #grid.solo { @apply mx-auto max-w-5xl; }

@@ -12,6 +12,7 @@
   <div class="chip"><span class="dot" id="live"></span><span id="livetxt">connecting</span></div>
   <div class="chip">widgets <b id="wcount">0</b></div>
   <button class="bell" id="libbtn">▤ library <span class="n" id="libn">0</span></button>
+  <button class="bell" id="schedbtn">⏱ schedules <span class="n" id="schedn">0</span></button>
   <button class="bell" id="bellbtn">◈ alerts <span class="n" id="belln">0</span></button>
   <button onclick="location.href='/'">admin</button>
 </header>
@@ -29,6 +30,41 @@
 <aside id="lib" class="aside hidden">
   <h3>// widget library</h3>
   <div id="liblist"></div>
+</aside>
+
+<aside id="sched" class="aside hidden">
+  <h3>// schedules <span id="schedct"></span>
+    <button id="schedadd">+ new</button></h3>
+  <div id="schedlist"></div>
+  <form id="schedform" class="sf hidden">
+    <label>what <input id="sf-text" placeholder="standup check / summarize #news" maxlength="400"></label>
+    <div class="sfrow">
+      <label>action <select id="sf-action">
+        <option value="say">post message</option>
+        <option value="agent">run agent</option></select></label>
+      <label>repeat <select id="sf-kind">
+        <option value="once">once</option>
+        <option value="daily">daily</option>
+        <option value="weekly">weekly</option>
+        <option value="interval">every N min</option></select></label>
+    </div>
+    <div class="sfrow">
+      <label class="sf-once">when <input type="datetime-local" id="sf-due"></label>
+      <label class="sf-at hidden">at <input type="time" id="sf-at" value="09:00"></label>
+      <label class="sf-every hidden">every <input type="number" id="sf-every" min="1" max="10080" value="30"> min</label>
+    </div>
+    <div class="sf-week hidden" id="sf-days">
+      <label><input type="checkbox" value="0">Mon</label>
+      <label><input type="checkbox" value="1">Tue</label>
+      <label><input type="checkbox" value="2">Wed</label>
+      <label><input type="checkbox" value="3">Thu</label>
+      <label><input type="checkbox" value="4">Fri</label>
+      <label><input type="checkbox" value="5">Sat</label>
+      <label><input type="checkbox" value="6">Sun</label>
+    </div>
+    <label>channel <input id="sf-ch" inputmode="numeric" placeholder="numeric channel id"></label>
+    <div class="sfact"><button type="submit">add schedule</button><span id="sf-err"></span></div>
+  </form>
 </aside>
 
 <div id="toasts" class="toasts"></div>
