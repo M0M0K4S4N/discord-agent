@@ -19,6 +19,7 @@ DEFAULT_SYSTEM_PROMPT = (
 class DiscordCfg:
     require_mention: bool = True
     auto_thread: bool = True
+    transparent: bool = True  # live tool-progress trail while the model works
     message_content_intent: bool = True
     allow_guilds: list[str] = field(default_factory=list)
     allow_users: list[str] = field(default_factory=list)

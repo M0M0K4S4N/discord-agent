@@ -40,6 +40,75 @@ def _split_message(text: str, limit: int = MAX_MSG_LEN) -> list[str]:
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 
+class TransparentProgress:
+    """Live tool-progress trail for one agent turn (discord.transparent).
+
+    Posts a "working…" message and edits it in place as tool calls come in from
+    the agent; when the body would exceed MAX_MSG_LEN it freezes the current
+    message and continues on a fresh one. `finish` swaps the last message for
+    the real answer (extra chunks go out as follow-up messages).
+    """
+
+    HEADER = "⏳ **working…**"
+    LINE_CAP = 160  # max chars per trail line
+
+    def __init__(self, channel, clock=time.monotonic) -> None:
+        self.channel = channel
+        self.clock = clock
+        self.msg = None  # current progress message (discord.Message)
+        self.lines: list[str] = []
+        self._last_edit = 0.0
+        self.dead = False  # a send/edit failed; stop touching Discord
+
+    def _body(self) -> str:
+        return self.HEADER + "\n" + "\n".join(self.lines)
+
+    async def event(self, ev: dict) -> None:
+        if self.dead:
+            return
+        line = ev["line"][: self.LINE_CAP]
+        if ev["kind"] == "result" and self.lines:
+            self.lines[-1] = line  # replace the pending call line in place
+        else:
+            if len(self._body()) + len(line) + 1 > MAX_MSG_LEN:
+                await self._flush(force=True)  # freeze the full message…
+                self.msg = None  # …and continue on a fresh one
+                self.lines = []
+            self.lines.append(line)
+        await self._flush()
+
+    async def _flush(self, force: bool = False) -> None:
+        if self.dead or (self.msg is not None and not force
+                         and self.clock() - self._last_edit < 1.0):
+            return  # rate-limit guard: at most ~1 edit/second otherwise
+        body = self._body()
+        try:
+            if self.msg is None:
+                self.msg = await self.channel.send(body)
+            else:
+                await self.msg.edit(content=body)
+            self._last_edit = self.clock()
+        except discord.HTTPException as e:
+            self.dead = True
+            log.warning("progress trail failed (%s) — dropping it for this turn", e)
+            raise  # the agent catches this and disables the callback
+
+    async def finish(self, reply: str) -> None:
+        """Swap the last progress message for the real answer."""
+        if self.dead or self.msg is None:
+            for chunk in _split_message(reply):
+                await self.channel.send(chunk)
+            return
+        chunks = _split_message(reply.strip() or "(empty reply)")
+        try:
+            await self.msg.edit(content=chunks[0])
+        except discord.HTTPException as e:
+            log.warning("progress finish: edit failed (%s); sending instead", e)
+            await self.channel.send(chunks[0])
+        for chunk in chunks[1:]:
+            await self.channel.send(chunk)
+
+
 def _looks_like_image(att) -> bool:
     ctype = getattr(att, "content_type", "") or ""
     if ctype.startswith("image/"):
@@ -373,16 +442,29 @@ class AgentBot(discord.Client):
         except Exception as e:
             log.warning("scheduled task: channel %s unavailable (%s)", channel_id, e)
             return False
+        editor = None
+        if self.cfg.discord.transparent and getattr(ch, "send", None) is not None:
+            editor = TransparentProgress(ch)
+            self.agent.progress = editor.event
         try:
             reply = await self.agent.run(
                 str(channel_id), f"[scheduled task] {prompt}", is_admin=True, user_id=None)
         except Exception as e:
             log.exception("scheduled task failed")
             reply = f"⚠️ scheduled task error: `{e}`"
+        finally:
+            self.agent.progress = None
         send = getattr(ch, "send", None)  # text/thread/DM channels only
         if send is None:
             log.warning("scheduled task: channel %s cannot receive messages", channel_id)
             return False
+        if editor is not None:
+            try:
+                await editor.finish((reply or "").strip() or "(empty reply)")
+            except Exception as e:
+                log.warning("scheduled task: progress finish failed (%s)", e)
+                return False
+            return True
         ok = True
         for chunk in _split_message((reply or "").strip() or "(empty reply)"):
             try:
@@ -413,6 +495,10 @@ class AgentBot(discord.Client):
         if plug is not None:
             plug.emit_message(message.author.display_name, text)
         async with target.typing():
+            editor = None
+            if self.cfg.discord.transparent:
+                editor = TransparentProgress(target)
+                self.agent.progress = editor.event
             try:
                 payload = await build_message_payload(
                     text, message.attachments,
@@ -422,8 +508,13 @@ class AgentBot(discord.Client):
             except Exception as e:
                 log.exception("agent run failed")
                 reply = f"⚠️ agent error: `{e}`"
-        for chunk in _split_message(reply.strip() or "(empty reply)"):
-            await target.send(chunk)
+            finally:
+                self.agent.progress = None
+        if editor is not None:
+            await editor.finish(reply.strip() or "(empty reply)")
+        else:
+            for chunk in _split_message(reply.strip() or "(empty reply)"):
+                await target.send(chunk)
 
     async def _route(self, message: discord.Message) -> discord.abc.Messageable | None:
         ch = message.channel

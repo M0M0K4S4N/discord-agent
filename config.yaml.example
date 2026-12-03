@@ -4,6 +4,9 @@ discord:
   token_env: DISCORD_BOT_TOKEN
   require_mention: true        # guild channels: reply only when mentioned (bot-owned threads always reply)
   auto_thread: true            # create a thread from the mention and continue there
+  transparent: true            # live tool-progress trail while the model works
+                               # (posts a "working…" message, edits it per tool call,
+                               # final answer replaces the last message)
   message_content_intent: true # enable Message Content Intent in the Discord dev portal too
   allow_guilds: []             # guild ids; empty = every guild the bot is in
   allow_users: []              # user ids allowed to talk; empty = everyone

@@ -8,6 +8,7 @@ import logging
 import mimetypes
 import re
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from .config import AgentCfg, CompressionCfg
 from .history import History, flatten_content
@@ -61,6 +62,24 @@ _SUMMARY_INSTR = (
 )
 
 
+def _clip(text: str, n: int = 160) -> str:
+    """One collapsed single line, capped at n chars (progress-trail safe)."""
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def _args_brief(arguments: dict) -> str:
+    try:
+        raw = json.dumps(arguments, ensure_ascii=False)
+    except (TypeError, ValueError):
+        raw = str(arguments)
+    return _clip(raw, 80)
+
+
+def _result_brief(out: str) -> str:
+    return _clip(strip_markup(out).split("\n", 1)[0], 60)
+
+
 class Agent:
     def __init__(self, cfg: AgentCfg, llm: LLMClient, skills: SkillRegistry, registry: ToolRegistry,
                  identity: IdentityStore | None = None, state_dir: Path | None = None,
@@ -78,6 +97,9 @@ class Agent:
         self.sessions: dict[str, list[dict]] = {}
         self._restored: set[str] = set()
         self._last_usage: dict[str, int] = {}  # real prompt tokens from the last LLM call
+        # transparent response: optional async callback(event dict) the gateway injects
+        # per turn; receives {"kind": "call"|"result", "line": "<display line>"}
+        self.progress: Callable[[dict], Awaitable[None]] | None = None
 
     @staticmethod
     def _safe_key(key: str) -> str:
@@ -120,6 +142,18 @@ class Agent:
             names = ", ".join(t["function"]["name"] for t in m["tool_calls"])
             content = f"{content or ''}\n[tool calls: {names}]"
         self.history.append(key, m.get("role", ""), content)
+
+    # ---- transparent response -------------------------------------------------
+
+    async def _progress(self, kind: str, line: str) -> None:
+        """Forward one tool-progress line to the gateway's live trail (if wired)."""
+        if self.progress is None:
+            return
+        try:
+            await self.progress({"kind": kind, "line": line})
+        except Exception as e:
+            log.warning("progress callback failed (%s) — disabling for this turn", e)
+            self.progress = None  # never kill a turn over cosmetics
 
     # ---- context compaction --------------------------------------------------
 
@@ -346,9 +380,14 @@ class Agent:
                 self._log_msg(session_key, am)
                 for tc in result.tool_calls:
                     log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
+                    call_line = f"🔧 {tc.name}({_args_brief(tc.arguments)}) …"
+                    await self._progress("call", call_line)
                     out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
                     if cs is not None:
                         cs.tool(tc.name)
+                    mark = "⚠️" if out.startswith("ERROR") else "✅"
+                    await self._progress(
+                        "result", f"🔧 {tc.name}({_args_brief(tc.arguments)}) {mark} {_result_brief(out)}")
                     tool_msg = {"role": "tool", "tool_call_id": tc.id,
                                 "content": out[: self.cfg.max_tool_output_chars]}
                     msgs.append(tool_msg)

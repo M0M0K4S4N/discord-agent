@@ -25,6 +25,7 @@ log = logging.getLogger("webui")
 FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("discord", "require_mention", "bool", "Require @mention in guild channels"),
     ("discord", "auto_thread", "bool", "Auto-create thread on mention"),
+    ("discord", "transparent", "bool", "Transparent response (live tool progress)"),
     ("discord", "message_content_intent", "bool", "Message content intent"),
     ("discord", "max_image_mb", "int", "Max image size (MB)"),
     ("discord", "max_images", "int", "Max images per message"),
