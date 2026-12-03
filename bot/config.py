@@ -20,6 +20,10 @@ class DiscordCfg:
     require_mention: bool = True
     auto_thread: bool = True
     transparent: bool = True  # live tool-progress trail while the model works
+    reactions: bool = True    # react on the user's message: working -> done/error
+    react_working: str = "👀"  # reaction while a reply is being prepared
+    react_done: str = "✅"     # reaction once the reply has landed
+    react_error: str = "⚠️"    # reaction when the turn ends in an error
     message_content_intent: bool = True
     allow_guilds: list[str] = field(default_factory=list)
     allow_users: list[str] = field(default_factory=list)

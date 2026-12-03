@@ -158,6 +158,44 @@ async def build_message_payload(text: str, attachments, max_image_mb: int, max_i
     return parts
 
 
+class ReactionState:
+    """Reaction lifecycle on the user's message (discord.reactions).
+
+    The working emoji goes on while the turn runs; when the reply has been
+    sent it is swapped for the done emoji (or the error emoji if the turn
+    failed). Purely cosmetic: every Discord failure is swallowed so the
+    reply itself is never affected.
+    """
+
+    def __init__(self, message, cfg, user) -> None:
+        self.message = message
+        self.user = user
+        self.emoji_working = cfg.react_working
+        self.emoji_done = cfg.react_done
+        self.emoji_error = cfg.react_error
+        self.started = False
+
+    async def start(self) -> None:
+        try:
+            await self.message.add_reaction(self.emoji_working)
+            self.started = True
+        except discord.HTTPException as e:
+            log.warning("working reaction failed (%s); no reactions this turn", e)
+
+    async def finish(self, failed: bool = False) -> None:
+        if not self.started:
+            return
+        try:
+            await self.message.remove_reaction(self.emoji_working, self.user)
+        except discord.HTTPException:
+            pass  # working mark may be stuck; still try the done mark
+        try:
+            await self.message.add_reaction(
+                self.emoji_error if failed else self.emoji_done)
+        except discord.HTTPException as e:
+            log.warning("done reaction failed (%s)", e)
+
+
 class AgentBot(discord.Client):
     def __init__(self, cfg: Config, cfg_path: str, agent: Agent, skills: SkillRegistry,
                  registry: ToolRegistry, mcp: MCPManager):
@@ -494,6 +532,11 @@ class AgentBot(discord.Client):
         plug = self.registry.ctx.plugins
         if plug is not None:
             plug.emit_message(message.author.display_name, text)
+        react = None
+        if self.cfg.discord.reactions:
+            react = ReactionState(message, self.cfg.discord, self.user)
+            await react.start()
+        failed = False
         async with target.typing():
             editor = None
             if self.cfg.discord.transparent:
@@ -508,6 +551,7 @@ class AgentBot(discord.Client):
             except Exception as e:
                 log.exception("agent run failed")
                 reply = f"⚠️ agent error: `{e}`"
+                failed = True
             finally:
                 self.agent.progress = None
         if editor is not None:
@@ -515,6 +559,8 @@ class AgentBot(discord.Client):
         else:
             for chunk in _split_message(reply.strip() or "(empty reply)"):
                 await target.send(chunk)
+        if react is not None:
+            await react.finish(failed)
 
     async def _route(self, message: discord.Message) -> discord.abc.Messageable | None:
         ch = message.channel

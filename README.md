@@ -11,6 +11,7 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Vision** — image attachments *and* MCP screenshots (browser tools) are sent to the model as base64 parts (needs a vision-capable model); `send_file` posts workspace files back to the channel
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
 - **Transparent response** — with `discord.transparent` the bot posts a live "working…" trail and edits it in place as it calls tools (rollover to a new message at the length limit; the final answer replaces the last message)
+- **Reactions** — with `discord.reactions` the bot marks the user's message 👀 while working and swaps it for ✅ once the reply is out (⚠️ instead when the turn errored); emojis configurable via `react_working`/`react_done`/`react_error`
 - **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
 - **Auto-compaction** — when the prompt passes `compression.threshold` of the context window, old messages are folded into a rolling summary by one LLM call; `/compact` triggers it manually (admin)
 - **Catch-up digest** — on reconnect the bot reads what was posted while it was offline and answers each channel once with a combined reply
