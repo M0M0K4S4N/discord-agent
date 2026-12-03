@@ -38,6 +38,8 @@ class ToolContext:
     plugins: PluginManager | None = None  # None = plugins disabled; manager drives add/remove
     knowledge: KnowledgeStore | None = None  # None = knowledge base disabled
     dashboard: "Dashboard | None" = None  # None = agent dashboard disabled
+    # wired by main.py -> gateway.send_file_to_channel: (channel_id, path, caption) -> (ok, detail)
+    send_files: Callable[[str, Path, str], Awaitable[tuple[bool, str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +192,27 @@ async def _run_shell(ctx: ToolContext, command: str, timeout_s: int = 60, workdi
 async def _read_skill(ctx: ToolContext, name: str) -> str:
     body = ctx.skills.get(name)
     return body or f"no skill named '{name}' — pick one from the skill list in your system prompt"
+
+
+async def _send_file(ctx: ToolContext, path: str, caption: str = "") -> str:
+    if ctx.send_files is None:
+        return "ERROR: file sending is not wired up (gateway offline or send_file disabled)"
+    sess = current_tool_session()
+    if sess is None:
+        return "ERROR: cannot determine the current channel"
+    try:
+        p = _jailed(ctx, path)
+    except ValueError as e:
+        return f"ERROR: {e}"
+    if not p.is_file():
+        return f"ERROR: no such file: {path}"
+    try:
+        ok, detail = await ctx.send_files(sess.session_key, p, str(caption)[:1800])
+    except Exception as e:
+        return f"ERROR: send failed: {type(e).__name__}: {e}"
+    if not ok:
+        return f"ERROR: could not send {p.name} ({detail})"
+    return f"sent {p.name} ({p.stat().st_size} bytes) to the channel"
 
 
 # ---------- long-term memory ----------
@@ -461,6 +484,20 @@ class ToolRegistry:
                                            "workdir": {"type": "string", "default": "."}},
                             "required": ["command"], "additionalProperties": False},
                            _run_shell, admin_only=True))
+        if t.send_file:
+            self._add(Tool(
+                "send_file",
+                "Send a file from the workspace to the current channel as a Discord "
+                "attachment — images render inline. Use it to show the user a screenshot "
+                "(e.g. one you took with a browser tool) or a file you generated.",
+                {"type": "object",
+                 "properties": {
+                     "path": {"type": "string",
+                              "description": "file path inside the workspace (e.g. mcp_images/…png)"},
+                     "caption": {"type": "string",
+                                 "description": "optional text posted with the file"}},
+                 "required": ["path"], "additionalProperties": False},
+                _send_file))
         if self.ctx.cfg.reminders.enabled and self.ctx.reminders is not None:
             self._add(Tool(
                 "remind",

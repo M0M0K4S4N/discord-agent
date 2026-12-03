@@ -8,7 +8,7 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **MCP tools** — stdio (`command/args`) and streamable-HTTP (`url`) servers in `config.yaml`, hot-reloaded via `/reload`
 - **Built-in tools** — `web_fetch`, `web_search`, `read_file`/`write_file`/`list_files` (jailed to `workspace/`), optional admin-only `run_shell`
 - **Memory** — `workspace/MEMORY.md` edited by the agent via `memory_read`/`memory_write`; injected into the system prompt each turn
-- **Vision** — image attachments are sent to the model as base64 parts (needs a vision-capable model)
+- **Vision** — image attachments *and* MCP screenshots (browser tools) are sent to the model as base64 parts (needs a vision-capable model); `send_file` posts workspace files back to the channel
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
 - **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
 - **Auto-compaction** — when the prompt passes `compression.threshold` of the context window, old messages are folded into a rolling summary by one LLM call; `/compact` triggers it manually (admin)
@@ -55,6 +55,11 @@ mcp:
     filesystem:
       command: npx
       args: ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+    agent-browser:             # real browser control (core profile keeps the context small)
+      command: agent-browser
+      args: [mcp, --tools, core]
+      env:
+        AGENT_BROWSER_SESSION: yume  # isolated session; omit to share the default one
     remote:
       url: https://example.com/mcp
 ```
@@ -438,6 +443,12 @@ so vision-capable models can see them. Oversized images (> `discord.max_image_mb
 beyond `discord.max_images` per message degrade to `[attachment: name]` notes. When someone uses
 Discord's reply feature, the referenced message is prefixed as `[replying to <author>: <text>]`
 so the agent knows what is being responded to.
+
+MCP tools can return images too (e.g. the agent-browser `screenshot` tool): the bridge saves each
+image block into `workspace/mcp_images/` and the agent loop re-injects the files as base64 parts on
+the next turn (up to 3 per tool result, 8 MB each), so the model actually sees what it captured.
+The `send_file` tool (config `tools.send_file`, on by default) posts any workspace file back to the
+channel as a Discord attachment — screenshots, generated documents, anything.
 
 ## Web UI
 

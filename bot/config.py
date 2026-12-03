@@ -75,6 +75,7 @@ class ToolsCfg:
     web_search: bool = True
     files: bool = True
     shell: bool = False
+    send_file: bool = True  # attach workspace files (e.g. MCP screenshots) to the channel
 
 
 @dataclass

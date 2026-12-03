@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
+import mimetypes
 import re
 from pathlib import Path
 
@@ -24,6 +26,30 @@ MARKUP_NUDGE = (
     "<DSML invoke> or <tool_call> in your reply."
 )
 COMPACTION_MARKER = "[CONTEXT SUMMARY — older conversation folded into this summary]"
+
+_IMAGE_MARKER_RE = re.compile(r"\[image saved: ([^\]]+)\]")
+_MAX_TOOL_IMAGES = 3            # images injected back into the prompt per tool call
+_MAX_TOOL_IMAGE_BYTES = 8 * 1024 * 1024
+
+
+def _image_parts(tool_output: str) -> list[dict]:
+    """Tool-role messages cannot carry images (OpenAI format), but MCP image blocks
+    are saved to disk by the bridge — hand them to the model as user-message parts."""
+    out: list[dict] = []
+    for marked in _IMAGE_MARKER_RE.findall(tool_output)[:_MAX_TOOL_IMAGES]:
+        raw = marked.rsplit(" (", 1)[0]  # drop the "(N bytes)" suffix the bridge appends
+        p = Path(raw)
+        try:
+            if not p.is_file() or p.stat().st_size > _MAX_TOOL_IMAGE_BYTES:
+                continue
+            mime = mimetypes.guess_type(p.name)[0] or "image/png"
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        except OSError:
+            continue
+        out.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+    return out
+
+
 _SUMMARY_INSTR = (
     "Summarize the following slice of a conversation so an assistant can continue "
     "seamlessly without seeing it. Use short sections: Goal, Constraints, Progress, "
@@ -327,6 +353,14 @@ class Agent:
                                 "content": out[: self.cfg.max_tool_output_chars]}
                     msgs.append(tool_msg)
                     self._log_msg(session_key, tool_msg)
+                    imgs = _image_parts(out)
+                    if imgs:
+                        im = {"role": "user", "content": (
+                            [{"type": "text",
+                              "text": f"[images returned by {tc.name} — attached so you can see them]"}]
+                            + imgs)}
+                        msgs.append(im)
+                        self._log_msg(session_key, im)
             # Tool budget exhausted: one final call with tools disabled so the
             # user still gets a real answer built from what was gathered.
             result = await self.llm.chat(msgs, None)

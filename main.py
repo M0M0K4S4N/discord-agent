@@ -49,7 +49,8 @@ def main() -> None:
     n_skills = skills.reload()
 
     cfg.workspace.mkdir(parents=True, exist_ok=True)
-    mcp = MCPManager(cfg.mcp_servers, tool_timeout_s=cfg.agent.tool_timeout_s)
+    mcp = MCPManager(cfg.mcp_servers, tool_timeout_s=cfg.agent.tool_timeout_s,
+                     image_dir=cfg.workspace / "mcp_images")
     reminders: Reminders | None = None
     if cfg.reminders.enabled:
         rem_path = cfg.config_root / cfg.reminders.db
@@ -108,6 +109,7 @@ def main() -> None:
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
         reminders.agent = bot.run_scheduled  # action='agent' schedules run one agent turn
+    registry.ctx.send_files = bot.send_file_to_channel  # send_file tool -> Discord attachments
     if reminders is not None and dash is not None:
         dash.attach_schedules(reminders)  # dashboard panel + push on every change
     log.info(
