@@ -224,6 +224,7 @@ class Plugin(BasePlugin):
                            parameters={"type": "object", "properties": {}},
                            handler=self._run)]   # handler(args, session) -> str
     def setup(self): ...      # once after load; raising fails the load
+    def self_test(self): ...  # load-time smoke check; raising rejects a rewrite
     def teardown(self): ...   # on unload/reload/shutdown — stop what you started
     def tasks(self): ...      # async loops ([self._watch] or [self._watch()]), started after READY
     def on_message(self, author, text): ...  # observer for messages the bot answers
@@ -234,6 +235,14 @@ class Plugin(BasePlugin):
 - Failure isolation: a plugin that fails to load is disabled with its traceback
   in `plugin_list` — the bot boots normally without it. `unload`/`reload` run
   `teardown()` and cancel background tasks before the fresh load.
+- **Draft-then-swap**: a new version is built and validated off to the side
+  (manifest, compile, import, tool names, `setup()`, `self_test()`) and only then
+  swapped in — a rewrite that fails leaves the version already serving in place.
+  If `plugin_create` fails to load, the previous files are restored on disk too.
+  One deliberate asymmetry: a failing `self_test()` on the *first* load warns and
+  keeps the plugin (boot may just have no network); on a *rewrite* it rejects the
+  version. Runtime errors inside a tool are a different class — they come back as
+  `ERROR: ...` strings and never take the bot down.
 - `/plugins list|reload|approve` (admin) manages plugins from Discord;
   `plugins.auto_approve: false` holds agent-created plugins until you approve.
 - Security: plugins are admin-approved code in your own process — they can do
@@ -509,4 +518,6 @@ json migration, schedule recurrence (daily/weekly/interval in a fixed timezone,
 reschedule-after-fire, no backlog replay, agent-action dispatch, pause/resume),
 dashboard (widget validation, new widget types, schedule API + WS fan-out),
 plugin lifecycle (load/reload/teardown, approval gate, caps,
-failure isolation), and a real MCP stdio round-trip (spawn → list → call → reload → call).
+failure isolation, draft-then-swap: a broken rewrite never replaces a working
+version and its files are rolled back), and a real MCP stdio round-trip
+(spawn → list → call → reload → call).

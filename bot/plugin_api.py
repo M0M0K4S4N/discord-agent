@@ -48,6 +48,15 @@ class Plugin:
     def setup(self) -> None:
         """Called once after load; raising here fails the load."""
 
+    def self_test(self) -> None:
+        """Optional smoke check run at load time, before the version goes live.
+
+        Raise on anything that means "this version is broken" — a failed config
+        read, an unreachable endpoint, a missing prerequisite. Keep it fast and
+        side-effect free: it also runs on every reload. The version is rejected
+        and the one already running stays in place.
+        """
+
     def teardown(self) -> None:
         """Called on unload/reload/shutdown — stop everything you started."""
 
