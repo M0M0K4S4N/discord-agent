@@ -13,10 +13,16 @@ from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
 from .skills import SkillRegistry
 from .stats import Stats
+from .tooltext import has_markup, recover, strip_markup
 from .tools import ToolRegistry, ToolSession, reset_tool_session, set_tool_session
 
 log = logging.getLogger("agent")
 
+MARKUP_NUDGE = (
+    "Your previous message contained tool-call markup as plain text. It was NOT executed. "
+    "Call tools through the function-calling API only, and never write tags such as "
+    "<DSML invoke> or <tool_call> in your reply."
+)
 COMPACTION_MARKER = "[CONTEXT SUMMARY — older conversation folded into this summary]"
 _SUMMARY_INSTR = (
     "Summarize the following slice of a conversation so an assistant can continue "
@@ -273,6 +279,7 @@ class Agent:
         if self.compression is not None:
             await self._maybe_compact(session_key, msgs)
         tools = self.registry.openai_schema()
+        nudged = False
         token = set_tool_session(ToolSession(session_key, user_id))
         try:
             for _ in range(self.cfg.max_tool_iterations):
@@ -282,8 +289,24 @@ class Agent:
                 if cs is not None:
                     cs.llm_calls += 1
                     cs.usage(result.prompt_tokens, result.completion_tokens)
+                if not result.tool_calls and tools:
+                    # Some endpoints serialise the call into the content as text
+                    # (<｜｜DSML｜｜ invoke …>). Execute it instead of showing markup.
+                    found = recover(result.content, known={t.name for t in self.registry.tools})
+                    if found.calls:
+                        log.warning("llm: recovered %d text tool call(s): %s",
+                                    len(found.calls), ", ".join(c.name for c in found.calls))
+                        result.tool_calls = found.calls
+                        result.content = found.text
+                    elif has_markup(result.content) and not nudged:
+                        # Markup naming a tool we do not have: one nudge, then give up
+                        # rather than looping on the same mistake.
+                        nudged = True
+                        log.warning("llm: text tool call markup with no usable tool — retrying once")
+                        msgs.append({"role": "system", "content": MARKUP_NUDGE})
+                        continue
                 if not result.tool_calls:
-                    reply = result.content.strip()
+                    reply = strip_markup(result.content).strip()
                     msgs.append({"role": "assistant", "content": reply})
                     self._log_msg(session_key, msgs[-1])
                     self._trim(msgs)
@@ -307,7 +330,8 @@ class Agent:
             # Tool budget exhausted: one final call with tools disabled so the
             # user still gets a real answer built from what was gathered.
             result = await self.llm.chat(msgs, None)
-            reply = (result.content or "").strip() or "(stopped: too many tool iterations)"
+            reply = (strip_markup(result.content or "").strip()
+                     or "(stopped: too many tool iterations)")
             msgs.append({"role": "assistant", "content": reply})
             self._log_msg(session_key, msgs[-1])
             self._trim(msgs)
@@ -322,7 +346,7 @@ class Agent:
     def _assistant_tool_msg(self, result: LLMResult) -> dict:
         return {
             "role": "assistant",
-            "content": result.content,
+            "content": strip_markup(result.content or ""),
             "tool_calls": [
                 {"id": tc.id, "type": "function",
                  "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)}}
