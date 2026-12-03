@@ -21,7 +21,9 @@ Your tools are named `mcp_agent-browser_agent_browser_*` — 29 of them: `open`,
 - Confirm where you are with `get_url` / `get_title`. Prefer deep-linking a search results URL (query URL-encoded) over fighting search boxes.
 - JS-heavy pages need a beat: `wait_for_load` / `wait_for_text` before deciding a page is empty.
 
-## Limits & safety
-- `screenshot` comes back as "[image content omitted]" — you cannot SEE images from MCP tools yet. Navigate by snapshot text and eval, not pixels.
+## Screenshots & showing images to the user
+- `screenshot` saves a PNG under `workspace/mcp_images/` and its result names the path — the image is attached to your next turn automatically, so you CAN see it. Use it to verify what a page really looks like (layout, broken UI, captcha prompts).
+- To show a picture to the user, call `send_file` with that path (e.g. `path: "mcp_images/…"`) — it posts the file to the channel as a Discord attachment.
+- Only the first 3 images per tool result are shown to you (8 MB cap each); files you generate or download into the workspace can be `send_file`'d the same way.
 - Image CAPTCHAs and login walls are unsolvable — tell the user instead of retrying. NEVER type passwords, card numbers, or OTP codes into any page; ask the user.
 - When a task must not wander off-site, pass `allowedDomains` (accepted on every tool) to lock traffic to those domains.

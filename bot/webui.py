@@ -41,6 +41,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("tools", "web_search", "bool", "Tool: web_search"),
     ("tools", "files", "bool", "Tool: files"),
     ("tools", "shell", "bool", "Tool: run_shell (admin)"),
+    ("tools", "send_file", "bool", "Tool: send_file (attachments)"),
     ("identity", "system_file", "str", "SYSTEM.md path"),
     ("identity", "soul_file", "str", "SOUL.md path"),
     ("memory", "enabled", "bool", "Long-term memory"),

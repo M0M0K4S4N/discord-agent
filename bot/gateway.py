@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 import discord
@@ -171,6 +172,23 @@ class AgentBot(discord.Client):
             return True
         except discord.HTTPException:
             return False
+
+    async def send_file_to_channel(self, channel_id: str, path: Path,
+                                   caption: str = "") -> tuple[bool, str]:
+        """Attachment delivery for the send_file tool; tolerant like send_to_channel."""
+        try:
+            ch = self.get_channel(int(channel_id))
+            if ch is None:
+                ch = await self.fetch_channel(int(channel_id))
+        except (ValueError, RuntimeError, discord.HTTPException):
+            return False, "channel not found"
+        if not isinstance(ch, discord.abc.Messageable):
+            return False, "channel cannot receive attachments"
+        try:
+            await ch.send(content=(caption or None), file=discord.File(str(path)))
+        except discord.HTTPException as e:
+            return False, f"discord error: {e}"
+        return True, ""
 
     def _is_admin(self, user_id: int) -> bool:
         return user_id in self._admin_ids

@@ -115,3 +115,49 @@ def test_gateway_reload_updates_agent_cfg(tmp_path, monkeypatch):
     assert agent.cfg.max_tool_iterations == 3
     assert bot.cfg.agent is agent.cfg
     assert bot._admin_ids == {999}
+
+
+def test_tool_images_injected_for_vision(tmp_path):
+    """MCP screenshots come back as [image saved: …] markers -> the next LLM call sees them."""
+    from bot.tools import Tool
+
+    registry, skills, cfg = make_setup(tmp_path)
+    shots = cfg.workspace / "mcp_images"
+    shots.mkdir(parents=True)
+    png = shots / "shot.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    async def shot(ctx, **kw):
+        return f"ok [image saved: {png} (13 bytes)]"
+    registry.tools.append(Tool("fake_shot", "pretend screenshot", {}, shot))
+
+    llm = FakeLLM([
+        LLMResult(content="", tool_calls=[ToolCall(id="t1", name="fake_shot", arguments={})]),
+        LLMResult(content="I see it"),
+    ])
+    agent = Agent(cfg.agent, llm, skills, registry)
+    reply = asyncio.run(agent.run("s1", "screenshot please"))
+    assert reply == "I see it"
+    msgs = agent.sessions["s1"]
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool", "user", "assistant"]
+    parts = msgs[4]["content"]
+    assert "fake_shot" in parts[0]["text"]
+    assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    # the follow-up LLM call actually carried the image parts
+    assert any(isinstance(m.get("content"), list)
+               and any(p["type"] == "image_url" for p in m["content"])
+               for m in llm.seen[1][0])
+
+
+def test_image_parts_cap(tmp_path):
+    """At most 3 images per tool call; missing files are skipped, not errors."""
+    from bot.agent import _image_parts
+
+    paths = []
+    for i in range(5):
+        p = tmp_path / f"a{i}.png"
+        p.write_bytes(b"x")
+        paths.append(p)
+    marks = " ".join(f"[image saved: {p} (1 bytes)]" for p in paths)
+    parts = _image_parts(marks + " [image saved: /nonexistent/x.png (1 bytes)]")
+    assert len(parts) == 3
