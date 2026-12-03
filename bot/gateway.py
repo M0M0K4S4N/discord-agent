@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import time
@@ -15,6 +16,7 @@ from .agent import Agent
 from .catchup import LIVE_SEEN_LIMIT, CatchupRunner
 from .config import Config, load_config
 from .mcp_bridge import MCPManager
+from .secrets import SecretStore
 from .skills import SkillRegistry
 from .tools import ToolRegistry
 from .webui import WebUI
@@ -158,6 +160,53 @@ async def build_message_payload(text: str, attachments, max_image_mb: int, max_i
     return parts
 
 
+class SecretModal(discord.ui.Modal):
+    """Popup the requesting user fills in; the value goes to the store only."""
+
+    def __init__(self, view: "SecretAskView") -> None:
+        super().__init__(title=view.prompt[:45] or "Secret input", timeout=300.0)
+        self.ask_view = view
+        self.value_input = discord.ui.TextInput(
+            label="Value (sent to the bot only, never in chat)",
+            style=discord.TextStyle.paragraph,
+            max_length=2000,
+            required=True)
+        self.add_item(self.value_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.ask_view.store.put(self.ask_view.name, self.value_input.value)
+        self.ask_view.got.set()
+        await interaction.response.send_message(
+            "✅ รับค่าแล้ว — ซ่อนจากบทสนทนา (ใช้ได้ครั้งเดียว อีกสักครู่บอทจะใช้ต่อ)",
+            ephemeral=True)
+
+
+class SecretAskView(discord.ui.View):
+    """Button under the bot's question; opens the modal for the asker only."""
+
+    def __init__(self, store: SecretStore, name: str, prompt: str,
+                 asker_id: int | None, timeout: float) -> None:
+        super().__init__(timeout=timeout)
+        self.store = store
+        self.name = name
+        self.prompt = prompt
+        self.asker_id = asker_id
+        self.got = asyncio.Event()
+        self.message: discord.Message | None = None  # set by ask_user_secret
+
+    @discord.ui.button(label="🔐 กรอกค่า", style=discord.ButtonStyle.primary)
+    async def enter(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if self.asker_id is not None and interaction.user.id != self.asker_id:
+            await interaction.response.send_message(
+                "prompt นี้เป็นของคนอื่น", ephemeral=True)
+            return
+        if self.got.is_set():
+            await interaction.response.send_message(
+                "ใส่ค่าไปแล้ว", ephemeral=True)
+            return
+        await interaction.response.send_modal(SecretModal(self))
+
+
 class ReactionState:
     """Reaction lifecycle on the user's message (discord.reactions).
 
@@ -211,6 +260,7 @@ class AgentBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.webui: WebUI | None = None
         self.dashboard: Any | None = None  # set by main.py when dashboard.enabled
+        self.secret_store: SecretStore | None = None  # set by main.py when tools.ask_secret
         self.catchup = CatchupRunner(self)
         self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
@@ -279,6 +329,46 @@ class AgentBot(discord.Client):
             return True
         except discord.HTTPException:
             return False
+
+    async def ask_user_secret(self, channel_id: str, name: str, prompt: str,
+                              asker_id: str | None) -> tuple[bool, str]:
+        """Private prompt for the ask_secret tool: button + modal in the channel.
+
+        Resolves to (ok, detail) for the tool; the value itself never passes
+        through this method — the modal writes it straight into the store.
+        """
+        store = self.secret_store
+        if store is None:
+            return False, "secret store unavailable (restart after enabling ask_secret)"
+        try:
+            ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+        except (ValueError, RuntimeError, discord.HTTPException):
+            return False, "channel not found"
+        if not isinstance(ch, discord.abc.Messageable):
+            return False, "channel cannot receive messages"
+        timeout = float(self.cfg.tools.ask_secret_timeout)
+        view = SecretAskView(store, name, str(prompt), int(asker_id) if asker_id else None, timeout)
+        note = (f"🔐 **{str(prompt)[:300]}**\n"
+                "กดปุ่มเพื่อกรอกค่า — ค่าถูกส่งให้บอทเท่านั้น ไม่ปรากฏในแชท "
+                "และโมเดลจะไม่เห็นค่า (ใช้ได้ครั้งเดียว)")
+        try:
+            view.message = await ch.send(note, view=view)
+        except discord.HTTPException as e:
+            return False, f"could not post the prompt ({e})"
+        try:
+            await asyncio.wait_for(view.got.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับค่า",
+                                        view=None)
+            except discord.HTTPException:
+                pass
+            return False, f"no value provided within {int(timeout)}s"
+        try:
+            await view.message.edit(content=note + "\n✅ ได้รับค่าแล้ว (ซ่อนอยู่)", view=None)
+        except discord.HTTPException:
+            pass
+        return True, "received"
 
     async def send_file_to_channel(self, channel_id: str, path: Path,
                                    caption: str = "") -> tuple[bool, str]:

@@ -20,6 +20,7 @@ from .dashboard import (ACCENTS, WIDGET_TYPES, Dashboard, _dash_delete,
 from .knowledge import KnowledgeStore
 from .mcp_bridge import MCPManager
 from .reminders import Reminders
+from .secrets import SECRET_NAME_RE, SecretStore
 from .skills import SkillRegistry
 
 if TYPE_CHECKING:
@@ -40,6 +41,11 @@ class ToolContext:
     dashboard: "Dashboard | None" = None  # None = agent dashboard disabled
     # wired by main.py -> gateway.send_file_to_channel: (channel_id, path, caption) -> (ok, detail)
     send_files: Callable[[str, Path, str], Awaitable[tuple[bool, str]]] | None = None
+    secrets: "SecretStore | None" = None  # transient user secrets (never in LLM context)
+    # wired by main.py -> gateway.ask_user_secret:
+    # (channel_id, name, prompt, asker_id) -> (ok, detail); the value goes straight
+    # into the SecretStore, never through here
+    ask_secret: Callable[[str, str, str, str | None], Awaitable[tuple[bool, str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +219,28 @@ async def _send_file(ctx: ToolContext, path: str, caption: str = "") -> str:
     if not ok:
         return f"ERROR: could not send {p.name} ({detail})"
     return f"sent {p.name} ({p.stat().st_size} bytes) to the channel"
+
+
+async def _ask_secret(ctx: ToolContext, name: str, prompt: str) -> str:
+    """Ask the user for a secret via a private Discord popup (gateway hook)."""
+    name = str(name).strip()
+    if not SECRET_NAME_RE.fullmatch(name):
+        return "ERROR: secret name must be 1-40 chars of letters/digits/._-"
+    if ctx.ask_secret is None:
+        return "ERROR: secret prompting is not wired up (gateway offline or ask_secret disabled)"
+    sess = current_tool_session()
+    if sess is None:
+        return "ERROR: cannot determine the current channel"
+    try:
+        ok, detail = await ctx.ask_secret(sess.session_key, name, str(prompt)[:500], sess.user_id)
+    except Exception as e:
+        return f"ERROR: prompt failed: {type(e).__name__}: {e}"
+    if not ok:
+        return f"ERROR: {detail}"
+    return (f'secret "{name}" received and stored (the value is hidden from you). '
+            f"To use it, pass {{{{secret:{name}}}}} as the tool argument where the "
+            "secret is needed — it is consumed by that one call. Never ask the "
+            "user to type the value in chat.")
 
 
 # ---------- long-term memory ----------
@@ -498,6 +526,22 @@ class ToolRegistry:
                                  "description": "optional text posted with the file"}},
                  "required": ["path"], "additionalProperties": False},
                 _send_file))
+        if t.ask_secret:
+            self._add(Tool(
+                "ask_secret",
+                "Ask the user for a secret (password, API key, token) through a "
+                "private Discord popup. The value is stored out-of-band: you never "
+                "see it. Where a tool needs the secret, pass {{secret:<name>}} as "
+                "the argument value — it is substituted at dispatch time and "
+                "consumed by that single call.",
+                {"type": "object",
+                 "properties": {
+                     "name": {"type": "string",
+                              "description": "short key to reference it later (e.g. github_token)"},
+                     "prompt": {"type": "string",
+                                "description": "what you need, e.g. 'the GitHub API token'"}},
+                 "required": ["name", "prompt"], "additionalProperties": False},
+                _ask_secret))
         if self.ctx.cfg.reminders.enabled and self.ctx.reminders is not None:
             self._add(Tool(
                 "remind",

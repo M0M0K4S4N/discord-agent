@@ -14,6 +14,7 @@ from .config import AgentCfg, CompressionCfg
 from .history import History, flatten_content
 from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
+from .secrets import expand_secrets
 from .skills import SkillRegistry
 from .stats import Stats
 from .tooltext import has_markup, recover, strip_markup
@@ -382,7 +383,12 @@ class Agent:
                     log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
                     call_line = f"🔧 {tc.name}({_args_brief(tc.arguments)}) …"
                     await self._progress("call", call_line)
-                    out = await self.registry.dispatch(tc.name, tc.arguments, is_admin)
+                    args, missing = expand_secrets(tc.arguments, self.registry.ctx.secrets)
+                    if missing:
+                        out = ("ERROR: secret(s) not found or expired (ask again "
+                               "with ask_secret): " + ", ".join(missing))
+                    else:
+                        out = await self.registry.dispatch(tc.name, args, is_admin)
                     if cs is not None:
                         cs.tool(tc.name)
                     mark = "⚠️" if out.startswith("ERROR") else "✅"

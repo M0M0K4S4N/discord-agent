@@ -12,6 +12,7 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 - **Session persistence** — per-channel history saved under `state/` and restored on restart; `/reset` clears both memory and disk
 - **Transparent response** — with `discord.transparent` the bot posts a live "working…" trail and edits it in place as it calls tools (rollover to a new message at the length limit; the final answer replaces the last message)
 - **Reactions** — with `discord.reactions` the bot marks the user's message 👀 while working and swaps it for ✅ once the reply is out (⚠️ instead when the turn errored); emojis configurable via `react_working`/`react_done`/`react_error`
+- **Secret prompt** — `ask_secret` lets the agent request a password/token via a private Discord popup (button + modal); the value is stored in memory only and substituted into tool arguments as `{{secret:name}}` at dispatch — the model sees the placeholder, never the value (config `tools.ask_secret`, `ask_secret_timeout`, `secret_ttl`)
 - **History & search** — every message also lands in a SQLite + FTS5 log; `/search <text>` finds anything ever said in any channel (admin)
 - **Auto-compaction** — when the prompt passes `compression.threshold` of the context window, old messages are folded into a rolling summary by one LLM call; `/compact` triggers it manually (admin)
 - **Catch-up digest** — on reconnect the bot reads what was posted while it was offline and answers each channel once with a combined reply
