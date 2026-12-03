@@ -1,11 +1,18 @@
 """Redmine REST client plugin.
 
 Tools: redmine_status / projects / issues / issue / create_issue /
-update_issue / log_time / meta / versions / sprint.
+update_issue / log_time / meta / versions / sprint / agile_sprint /
+agile_issues / raw.
 
-Sprints are Redmine versions: `redmine_sprint` picks the current open one
-(version whose date range covers today, else the earliest upcoming due date)
-and lists its issues.
+Two different notions of "sprint" live in this Redmine:
+  * plain Redmine versions  -> `redmine_versions` / `redmine_sprint`
+  * Redmine Agile sprints  -> `redmine_agile_sprint` (per issue) /
+    `redmine_agile_issues` (list by sprint)
+
+The Agile plugin does not expose sprint attributes in the issue payload (no
+include works). The only readable endpoint is `issues/<id>/agile_data.json`,
+which returns {id, issue_id, position, story_points, agile_sprint_id, color}.
+Sprint moves show up in the journals as property="attr" name="agile_sprint".
 
 Config (plugins.config.redmine in config.yaml, or env vars):
     url: https://redmine.example.com     (or REDMINE_URL)
@@ -35,7 +42,6 @@ OPEN_VERSION_STATUS = {"open", "locked"}
 
 
 def _opt_int(value):
-    """Parse an optional positive int from config; None when unset/blank/invalid."""
     if value in (None, "", False):
         return None
     try:
@@ -46,7 +52,6 @@ def _opt_int(value):
 
 
 def _d(value):
-    """Best-effort ISO date (YYYY-MM-DD) from a Redmine date/datetime string."""
     s = str(value or "")[:10]
     try:
         return date.fromisoformat(s)
@@ -71,7 +76,6 @@ class RedmineError(Exception):
 
 
 class Plugin(BasePlugin):
-    # ---------- lifecycle ----------
 
     def setup(self) -> None:
         cfg = self.ctx.config or {}
@@ -79,13 +83,13 @@ class Plugin(BasePlugin):
         self.key = str(cfg.get("api_key") or os.environ.get("REDMINE_API_KEY") or "").strip()
         self.timeout = int(cfg.get("timeout") or 25)
         self.default_project = cfg.get("default_project")
-        # nullable: a configured user id wins over users/current.json
         self.user_id = _opt_int(cfg.get("user_id") or os.environ.get("REDMINE_USER_ID"))
         self._me_cache = None
         self._meta = {}
         self._meta_at = 0.0
         self._projects = None
         self._projects_at = 0.0
+        self._agile_cache = {}  # agile_sprint_id -> {ts, issues} for N+1 fallback
         if not self.base or not self.key:
             self.ctx.log.warning(
                 "redmine not configured: set plugins.config.redmine.url + api_key "
@@ -96,29 +100,23 @@ class Plugin(BasePlugin):
                 "redmine plugin ready -> %s (user_id=%s)", self.base, self.user_id or "auto"
             )
 
-    # ---------- HTTP ----------
-
     def self_test(self) -> None:
-        """Load-time smoke check: a configured Redmine must actually answer.
-
-        This is what keeps a broken rewrite (bad URL, revoked key, mangled
-        identity code) from replacing a version that is serving fine. An
-        unconfigured plugin still loads — its tools explain what is missing.
-        """
         if not self.base or not self.key:
             return
         data = self._request("GET", "users/current.json")
         if not ((data or {}).get("user") or {}).get("id"):
             raise RedmineError("users/current.json returned no user payload")
 
-    def _request(self, method: str, path: str, params: dict | None = None, body=None):
+    def _request(self, method: str, path: str, params: dict | None = None, body=None, raw_query: str | None = None):
         if not self.base or not self.key:
             raise RedmineError(
                 "Redmine is not configured yet - I need the base URL and an API key "
                 "(plugins.config.redmine.url / api_key)."
             )
         url = f"{self.base}/{path.lstrip('/')}"
-        if params:
+        if raw_query is not None:
+            url += "?" + raw_query
+        elif params:
             clean = {k: v for k, v in params.items() if v not in (None, "")}
             if clean:
                 url += "?" + urllib.parse.urlencode(clean, doseq=True)
@@ -151,8 +149,8 @@ class Plugin(BasePlugin):
         except json.JSONDecodeError as exc:
             raise RedmineError(f"non-JSON reply from /{path} (wrong URL or a login page?)") from exc
 
-    async def _call(self, method: str, path: str, params: dict | None = None, body=None):
-        return await asyncio.to_thread(self._request, method, path, params, body)
+    async def _call(self, method: str, path: str, params: dict | None = None, body=None, raw_query: str | None = None):
+        return await asyncio.to_thread(self._request, method, path, params, body, raw_query)
 
     async def _run(self, fn, *args) -> str:
         try:
@@ -163,10 +161,7 @@ class Plugin(BasePlugin):
             self.ctx.log.exception("redmine tool failed")
             return f"ERROR: {type(exc).__name__}: {exc}"
 
-    # ---------- lookups ----------
-
     async def _whoami(self) -> dict:
-        """Current user payload: config user_id first, else users/current.json."""
         if self._me_cache is not None:
             return self._me_cache
         if self.user_id:
@@ -174,7 +169,6 @@ class Plugin(BasePlugin):
                 data = await self._call("GET", f"users/{self.user_id}.json")
                 me = data.get("user") or {}
             except RedmineError:
-                # reading a single user can need admin rights; the id alone is enough
                 me = {}
             if me:
                 me["id"] = me.get("id") or self.user_id
@@ -256,15 +250,38 @@ class Plugin(BasePlugin):
         raise RedmineError(f"unknown project '{value}' (try redmine_projects)")
 
     async def _versions(self, project) -> tuple:
-        """Sprints are versions: (project, [version dicts])."""
         pid = await self._project_id(project)
         data = await self._call("GET", f"projects/{pid}/versions.json")
         return pid, data.get("versions") or []
 
+    async def _agile_data(self, issue_id: int):
+        try:
+            data = await self._call("GET", f"issues/{issue_id}/agile_data.json")
+        except RedmineError:
+            return None
+        return data.get("agile_data") or None
+
+    async def _agile_sprints(self, project) -> tuple:
+        pid = await self._project_id(project)
+        try:
+            data = await self._call("GET", f"projects/{pid}/agile_sprints.json")
+        except RedmineError:
+            return pid, []
+        return pid, data.get("sprints") or []
+
+    @staticmethod
+    def _sprint_moves(journals: list) -> list:
+        moves = []
+        for j in journals or []:
+            for det in j.get("details") or []:
+                if det.get("property") == "attr" and det.get("name") == "agile_sprint":
+                    moves.append((str(j.get("created_on", ""))[:16].replace("T", " "),
+                                  (j.get("user") or {}).get("name", "?"),
+                                  det.get("old_value"), det.get("new_value")))
+        return moves
+
     @staticmethod
     def _pick_sprint(versions: list, wanted=None):
-        """Pick the current sprint: explicit match, else the open version covering today,
-        else the earliest open one not yet due, else the most recent open one."""
         today = date.today()
         if wanted not in (None, ""):
             s = str(wanted).strip()
@@ -285,23 +302,17 @@ class Plugin(BasePlugin):
         if not openish:
             return None
 
-        def span(v):
-            return _d(v.get("start_date")), _d(v.get("due_date"))
-
-        # 1) open version whose start/due range covers today
         covering = []
         for v in openish:
-            start, due = span(v)
+            start, due = _d(v.get("start_date")), _d(v.get("due_date"))
             if due and due >= today and (start is None or start <= today):
                 covering.append(v)
         if covering:
             return sorted(covering, key=lambda v: str(v.get("due_date")))[0]
-        # 2) earliest open version due in the future
         upcoming = sorted((v for v in openish if _d(v.get("due_date")) and _d(v["due_date"]) >= today),
                           key=lambda v: str(v.get("due_date")))
         if upcoming:
             return upcoming[0]
-        # 3) open version with no due date, else the latest open one
         undated = [v for v in openish if not _d(v.get("due_date"))]
         if undated:
             return undated[0]
@@ -353,6 +364,49 @@ class Plugin(BasePlugin):
             lines.append(f"  {self.base}/issues/{item['id']}")
         return "\n".join(lines)
 
+    # ---------- agile sprint helpers ----------
+
+    async def _agile_issues_by_sprint(self, project, agile_sprint_id: int, status_id="open", assignee=None, limit=50):
+        """Try UI filter syntax first, fall back to N+1 agile_data scan."""
+        pid = await self._project_id(project)
+        # Build the UI-style filter query
+        q = f"set_filter=1&f[]=status_id&op[status_id]={status_id}&f[]=agile_sprints&op[agile_sprints]==&v[agile_sprints][]={agile_sprint_id}"
+        if assignee:
+            aid = await self._user_id(assignee)
+            q += f"&f[]=assigned_to_id&op[assigned_to_id]==&v[assigned_to_id][]={aid}"
+        q += f"&limit={min(limit, 100)}&sort=id:desc"
+        try:
+            data = await self._call("GET", f"projects/{pid}/issues.json", raw_query=q)
+        except RedmineError:
+            data = {}
+        issues = data.get("issues") or []
+        total = int(data.get("total_count") or 0)
+
+        # Check if the filter actually worked: if total == all open issues, filter was ignored
+        if total > 0:
+            # Verify by checking the first issue's agile_sprint_id
+            if issues:
+                first = await self._agile_data(issues[0]["id"])
+                if first and first.get("agile_sprint_id") == agile_sprint_id:
+                    return pid, f"UI filter (fast)", data.get("total_count", len(issues)), issues
+
+        # Fallback: N+1 scan of open issues
+        self.ctx.log.info("agile filter ignored by server, falling back to N+1 scan")
+        all_data = await self._call("GET", f"projects/{pid}/issues.json",
+                                    {"status_id": status_id, "limit": 100, "sort": "id:desc"})
+        all_issues = all_data.get("issues") or []
+        all_total = int(all_data.get("total_count") or 0)
+        matched = []
+        for i in all_issues:
+            ad = await self._agile_data(i["id"])
+            if ad and ad.get("agile_sprint_id") == agile_sprint_id:
+                matched.append(i)
+            if len(matched) >= limit:
+                break
+        # Cache result
+        self._agile_cache[agile_sprint_id] = {"ts": time.time(), "issues": matched}
+        return pid, f"N+1 scan ({len(all_issues)} checked of {all_total} total)", len(matched), matched
+
     # ---------- tools ----------
 
     def tools(self) -> list[PluginTool]:
@@ -367,14 +421,14 @@ class Plugin(BasePlugin):
                            "limit": {"type": "integer", "description": "max projects to print, default 30"}},
                         "additionalProperties": False}, self._t_projects),
             PluginTool("redmine_versions",
-                       "List versions/sprints of a project with status and due date. Open ones first.",
+                       "List Redmine versions (the version-based sprints) of a project with status and due date. Open ones first.",
                        {"type": "object", "properties": {
                            "project": {"type": "string", "description": "project identifier, name or id"},
                            "open_only": {"type": "boolean", "description": "only open/locked versions (default true)"},
                            "limit": {"type": "integer", "description": "default 30"}},
                         "additionalProperties": False}, self._t_versions),
             PluginTool("redmine_sprint",
-                       "List the current sprint (= open Redmine version covering today) of a project and its issues. Pass sprint to pick another one.",
+                       "List the current version-based sprint (open version covering today) of a project and its issues. Pass sprint to pick another one.",
                        {"type": "object", "properties": {
                            "project": {"type": "string", "description": "project identifier, name or id"},
                            "sprint": {"type": "string", "description": "version name or id; omit for the current sprint"},
@@ -382,6 +436,27 @@ class Plugin(BasePlugin):
                            "assignee": {"type": "string", "description": "me, login, name, id or 'none'"},
                            "limit": {"type": "integer", "description": "default 50, max 100"}},
                         "additionalProperties": False}, self._t_sprint),
+            PluginTool("redmine_agile_sprint",
+                       "Which Redmine Agile sprint (agile_sprint_id) an issue belongs to, its story points/position, and its sprint-move history from the journals.",
+                       {"type": "object", "properties": {
+                           "issue_id": {"type": "integer"},
+                           "moves": {"type": "integer", "description": "how many sprint moves to print, default 10"}},
+                        "required": ["issue_id"], "additionalProperties": False}, self._t_agile_sprint),
+            PluginTool("redmine_agile_issues",
+                       "List issues in a Redmine Agile sprint by agile_sprint_id. Tries the UI filter first (f[]=agile_sprints), falls back to N+1 agile_data scan. Use redmine_agile_sprint on any issue to find its agile_sprint_id first.",
+                       {"type": "object", "properties": {
+                           "project": {"type": "string", "description": "project identifier, name or id"},
+                           "agile_sprint_id": {"type": "integer", "description": "from redmine_agile_sprint output"},
+                           "status": {"type": "string", "description": "open (default) | closed | *"},
+                           "assignee": {"type": "string", "description": "me, login, name, id or 'none'"},
+                           "limit": {"type": "integer", "description": "default 50, max 100"}},
+                        "required": ["project", "agile_sprint_id"], "additionalProperties": False}, self._t_agile_issues),
+            PluginTool("redmine_raw",
+                       "Raw Redmine GET with a pre-encoded query string (escape hatch for filters the REST API ignores, like f[]=agile_sprints). Returns raw JSON.",
+                       {"type": "object", "properties": {
+                           "path": {"type": "string", "description": "e.g. issues.json or projects/active/issues.json"},
+                           "raw_query": {"type": "string", "description": "pre-encoded query string, e.g. f[]=status_id&op[status_id]=o"}},
+                        "required": ["path"], "additionalProperties": False}, self._t_raw),
             PluginTool("redmine_issues",
                        "Search Redmine issues. Filters: project, status (open/closed/*/status name), assignee, author, tracker, priority, subject text, updated within N days.",
                        {"type": "object", "properties": {
@@ -397,7 +472,7 @@ class Plugin(BasePlugin):
                            "limit": {"type": "integer", "description": "default 20, max 100"}},
                         "additionalProperties": False}, self._t_issues),
             PluginTool("redmine_issue",
-                       "Read one issue in full: fields, description, latest comments and attachments.",
+                       "Read one issue in full: fields, agile sprint data, description, latest comments and attachments.",
                        {"type": "object", "properties": {
                            "issue_id": {"type": "integer"},
                            "include": {"type": "string", "description": "extra includes, e.g. 'journals,attachments,relations' (default journals,attachments)"},
@@ -414,13 +489,13 @@ class Plugin(BasePlugin):
                            "priority": {"type": "string", "description": "Low, Normal, High, ..."},
                            "assignee": {"type": "string", "description": "me, login, name or id"},
                            "parent_issue_id": {"type": "integer"},
-                           "fixed_version_id": {"type": "integer", "description": "sprint/version id"},
+                           "fixed_version_id": {"type": "integer", "description": "version/sprint id"},
                            "start_date": {"type": "string", "description": "YYYY-MM-DD"},
                            "due_date": {"type": "string", "description": "YYYY-MM-DD"},
                            "estimated_hours": {"type": "number"}},
                         "required": ["subject"], "additionalProperties": False}, self._t_create),
             PluginTool("redmine_update_issue",
-                       "Update an issue (status, assignee, priority, progress, subject/description, due date, sprint) and/or add a comment via notes.",
+                       "Update an issue (status, assignee, priority, progress, subject/description, due date, version) and/or add a comment via notes.",
                        {"type": "object", "properties": {
                            "issue_id": {"type": "integer"},
                            "status": {"type": "string", "description": "new status name, e.g. In Progress, Closed"},
@@ -430,7 +505,7 @@ class Plugin(BasePlugin):
                            "subject": {"type": "string"},
                            "description": {"type": "string"},
                            "due_date": {"type": "string", "description": "YYYY-MM-DD"},
-                           "fixed_version_id": {"type": "integer", "description": "move to sprint/version id"},
+                           "fixed_version_id": {"type": "integer", "description": "move to version/sprint id"},
                            "notes": {"type": "string", "description": "comment to append"},
                            "private_notes": {"type": "boolean"}},
                         "required": ["issue_id"], "additionalProperties": False}, self._t_update),
@@ -498,7 +573,7 @@ class Plugin(BasePlugin):
             head = (f"project {pid}: {len(versions)} version(s), "
                     f"{len([v for v in versions if str(v.get('status')) in OPEN_VERSION_STATUS])} open")
             if not pool:
-                return head + "\nno open versions - every sprint is closed"
+                return head + "\nno open versions - every version/sprint is closed"
             rows = [head]
             for v in pool[:limit]:
                 rows.append(f"- {v.get('name')} (id={v.get('id')}) status={v.get('status')} "
@@ -516,8 +591,9 @@ class Plugin(BasePlugin):
                 return f"project {pid} has no versions/sprints - cannot tell the current sprint"
             v = self._pick_sprint(versions, args.get("sprint"))
             if not v:
-                return (f"project {pid}: no open sprint right now (all "
-                        f"{len(versions)} version(s) are closed). Pass sprint=<name or id> to read one.")
+                return (f"project {pid}: no open version/sprint right now (all "
+                        f"{len(versions)} version(s) are closed). Pass sprint=<name or id> to read one, "
+                        f"or use redmine_agile_sprint for Redmine Agile sprints.")
             base = {"project_id": pid, "fixed_version_id": v["id"],
                     "limit": min(int(args.get("limit") or 50), 100),
                     "sort": "priority:desc,updated_on:desc"}
@@ -534,7 +610,7 @@ class Plugin(BasePlugin):
             total_params["limit"] = 1
             total = (await self._call("GET", "issues.json", total_params)).get("total_count", 0)
             head = [
-                f"sprint: {v.get('name')} (id={v.get('id')}) in project {pid}",
+                f"sprint (version): {v.get('name')} (id={v.get('id')}) in project {pid}",
                 f"status={v.get('status')} start={v.get('start_date') or '-'} "
                 f"due={v.get('due_date') or '-'} {_days_left(v.get('due_date'))}".strip(),
                 f"issues: {data.get('total_count', len(issues))} shown of {total} in sprint",
@@ -543,6 +619,75 @@ class Plugin(BasePlugin):
                 head.append("no issues for this filter")
                 return "\n".join(head)
             return "\n".join(head + [self._fmt_issue(i) for i in issues])
+        return await self._run(_impl)
+
+    async def _t_agile_sprint(self, args, session) -> str:
+        async def _impl():
+            issue_id = int(args["issue_id"])
+            data = await self._call("GET", f"issues/{issue_id}.json", {"include": "journals"})
+            it = data.get("issue") or {}
+            agile = await self._agile_data(issue_id)
+            lines = [f"issue #{issue_id}: {it.get('subject', '?')}",
+                     f"project: {(it.get('project') or {}).get('name', '?')}"]
+            if agile is None:
+                lines.append("agile_data: not available (Redmine Agile plugin not enabled for this project?)")
+            else:
+                lines.append(f"agile_data_id={agile.get('id')} agile_sprint_id={agile.get('agile_sprint_id')} "
+                             f"position={agile.get('position')} story_points={agile.get('story_points')}")
+                sid = agile.get("agile_sprint_id")
+                if sid:
+                    for url in (f"agile_sprints/{sid}.json", f"projects/"
+                                f"{(it.get('project') or {}).get('id')}/agile_sprints/{sid}.json"):
+                        try:
+                            sd = await self._call("GET", url)
+                        except RedmineError:
+                            continue
+                        sp = sd.get("agile_sprint") or sd.get("sprint") or {}
+                        if sp:
+                            lines.append(f"sprint: {sp.get('name')} "
+                                         f"start={sp.get('start_date') or '-'} "
+                                         f"due={sp.get('end_date') or sp.get('due_date') or '-'}")
+                        break
+                    else:
+                        lines.append("sprint detail: endpoint not readable via REST "
+                                     "(GET /agile_sprints/<id>.json returns 404) - only the id is exposed")
+            moves = self._sprint_moves(it.get("journals"))
+            if moves:
+                limit = min(int(args.get("moves") or 10), 50)
+                lines.append(f"sprint moves ({len(moves)}):")
+                for when, who, old, new in moves[-limit:]:
+                    lines.append(f"- {when} {who}: {old or '(none)'} -> {new or '(none)'}")
+            else:
+                lines.append("sprint moves: none recorded")
+            return "\n".join(lines)
+        return await self._run(_impl)
+
+    async def _t_agile_issues(self, args, session) -> str:
+        async def _impl():
+            project = args["project"]
+            sid = int(args["agile_sprint_id"])
+            status = str(args.get("status") or "open").strip().lower()
+            status_id = STATUS_KEYWORDS.get(status, status)
+            limit = min(int(args.get("limit") or 50), 100)
+            assignee = args.get("assignee")
+            pid, method, total, issues = await self._agile_issues_by_sprint(
+                project, sid, status_id=status_id, assignee=assignee, limit=limit)
+            if not issues:
+                return f"project {pid}: no issues in agile sprint #{sid} (method: {method})"
+            lines = [
+                f"project {pid}: agile sprint #{sid} — {total} issue(s) via {method}:"
+            ]
+            for i in issues:
+                lines.append(self._fmt_issue(i))
+            return "\n".join(lines)
+        return await self._run(_impl)
+
+    async def _t_raw(self, args, session) -> str:
+        async def _impl():
+            path = args["path"]
+            raw_query = args.get("raw_query")
+            data = await self._call("GET", path, raw_query=raw_query)
+            return json.dumps(data, ensure_ascii=False, indent=2, default=str)[:6000]
         return await self._run(_impl)
 
     async def _t_issues(self, args, session) -> str:
@@ -593,8 +738,14 @@ class Plugin(BasePlugin):
             it = data.get("issue") or {}
             lines = [self._fmt_issue(it, detailed=True)]
             if it.get("fixed_version"):
-                lines.append(f"sprint: {it['fixed_version'].get('name')} "
+                lines.append(f"version: {it['fixed_version'].get('name')} "
                              f"(id={it['fixed_version'].get('id')})")
+            agile = await self._agile_data(issue_id)
+            if agile is not None:
+                lines.append(f"agile sprint: id={agile.get('agile_sprint_id')} "
+                             f"position={agile.get('position')} "
+                             f"story_points={agile.get('story_points')} "
+                             f"(read from issues/{issue_id}/agile_data.json)")
             desc = (it.get("description") or "").strip()
             lines.append("description:\n" + (desc if desc else "(empty)"))
             journals = [j for j in (it.get("journals") or []) if (j.get("notes") or "").strip()]
