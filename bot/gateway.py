@@ -207,6 +207,77 @@ class SecretAskView(discord.ui.View):
         await interaction.response.send_modal(SecretModal(self))
 
 
+class AskUserModal(discord.ui.Modal):
+    """Popup for a free-form answer; the text goes back to the agent openly."""
+
+    def __init__(self, view: "AskUserView") -> None:
+        super().__init__(title=view.question[:45] or "Agent question", timeout=300.0)
+        self.ask_view = view
+        self.answer_input = discord.ui.TextInput(
+            label="Your answer (sent to the bot to continue the task)",
+            style=discord.TextStyle.paragraph,
+            max_length=2000,
+            required=True)
+        self.add_item(self.answer_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        self.ask_view.answer = self.answer_input.value
+        self.ask_view.got.set()
+        await interaction.response.send_message(
+            "✅ รับคำตอบแล้ว — บอทจะใช้ตอบต่อในงานที่กำลังทำ",
+            ephemeral=True)
+
+
+class AskUserView(discord.ui.View):
+    """Buttons under the bot's question; choice mode or a modal opener."""
+
+    CONFIRM = "✅ รับคำตอบแล้ว — บอทจะใช้ตอบต่อในงานที่กำลังทำ"
+
+    def __init__(self, question: str, choices: list[str],
+                 asker_id: int | None, timeout: float) -> None:
+        super().__init__(timeout=timeout)
+        self.question = question
+        self.choices = choices
+        self.asker_id = asker_id
+        self.got = asyncio.Event()
+        self.answer: str | None = None
+        self.message: discord.Message | None = None  # set by ask_user_question
+        if choices:
+            for label in choices:
+                self.add_item(self._choice_button(label[:80]))
+        else:
+            self.add_item(self._modal_button())
+
+    def _choice_button(self, label: str) -> discord.ui.Button:
+        async def cb(interaction: discord.Interaction) -> None:
+            if not await self._check(interaction):
+                return
+            self.answer = label
+            self.got.set()
+            await interaction.response.send_message(self.CONFIRM, ephemeral=True)
+        button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
+        button.callback = cb
+        return button
+
+    def _modal_button(self) -> discord.ui.Button:
+        async def cb(interaction: discord.Interaction) -> None:
+            if not await self._check(interaction):
+                return
+            await interaction.response.send_modal(AskUserModal(self))
+        button = discord.ui.Button(label="💬 ตอบ", style=discord.ButtonStyle.primary)
+        button.callback = cb
+        return button
+
+    async def _check(self, interaction: discord.Interaction) -> bool:
+        if self.asker_id is not None and interaction.user.id != self.asker_id:
+            await interaction.response.send_message("คำถามนี้เป็นของคนอื่น", ephemeral=True)
+            return False
+        if self.got.is_set():
+            await interaction.response.send_message("ตอบไปแล้ว", ephemeral=True)
+            return False
+        return True
+
+
 class ReactionState:
     """Reaction lifecycle on the user's message (discord.reactions).
 
@@ -369,6 +440,45 @@ class AgentBot(discord.Client):
         except discord.HTTPException:
             pass
         return True, "received"
+
+    async def ask_user_question(self, channel_id: str, question: str,
+                                choices: list[str],
+                                asker_id: str | None) -> tuple[bool, str]:
+        """Open prompt for the ask_user tool: buttons (or modal) in the channel.
+
+        Unlike ask_user_secret the answer is PUBLIC to the agent — it returns
+        as (True, <the answer text>) and lands in the tool result.
+        """
+        try:
+            ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+        except (ValueError, RuntimeError, discord.HTTPException):
+            return False, "channel not found"
+        if not isinstance(ch, discord.abc.Messageable):
+            return False, "channel cannot receive messages"
+        timeout = float(self.cfg.tools.ask_user_timeout)
+        view = AskUserView(str(question), list(choices or []),
+                           int(asker_id) if asker_id else None, timeout)
+        how = ("กดปุ่มตัวเลือกเพื่อตอบ" if choices
+               else "กดปุ่มเพื่อพิมพ์คำตอบ — คำตอบจะถูกส่งให้บอทใช้ทำงานต่อ")
+        note = f"💬 **{str(question)[:300]}**\n{how}"
+        try:
+            view.message = await ch.send(note, view=view)
+        except discord.HTTPException as e:
+            return False, f"could not post the question ({e})"
+        try:
+            await asyncio.wait_for(view.got.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับคำตอบ",
+                                        view=None)
+            except discord.HTTPException:
+                pass
+            return False, f"no answer provided within {int(timeout)}s"
+        try:
+            await view.message.edit(content=note + "\n✅ ได้รับคำตอบแล้ว", view=None)
+        except discord.HTTPException:
+            pass
+        return True, view.answer or ""
 
     async def send_file_to_channel(self, channel_id: str, path: Path,
                                    caption: str = "") -> tuple[bool, str]:

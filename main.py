@@ -116,6 +116,8 @@ def main() -> None:
         registry.ctx.secrets = secret_store
         bot.secret_store = secret_store
         registry.ctx.ask_secret = bot.ask_user_secret  # ask_secret tool -> popup prompt
+    if cfg.tools.ask_user:
+        registry.ctx.ask_user = bot.ask_user_question  # ask_user tool -> buttons/modal
     if reminders is not None and dash is not None:
         dash.attach_schedules(reminders)  # dashboard panel + push on every change
     log.info(

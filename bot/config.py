@@ -83,6 +83,8 @@ class ToolsCfg:
     send_file: bool = True  # attach workspace files (e.g. MCP screenshots) to the channel
     ask_secret: bool = True  # ask_secret tool: private Discord popup for secrets
     ask_secret_timeout: int = 120  # seconds the user has to click + submit the popup
+    ask_user: bool = True  # ask_user tool: open buttons/modal question mid-task
+    ask_user_timeout: int = 180  # seconds the user has to answer an ask_user prompt
     secret_ttl: int = 600  # seconds a stored secret stays valid (single use; restart to apply)
 
 

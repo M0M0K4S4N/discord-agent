@@ -46,6 +46,10 @@ class ToolContext:
     # (channel_id, name, prompt, asker_id) -> (ok, detail); the value goes straight
     # into the SecretStore, never through here
     ask_secret: Callable[[str, str, str, str | None], Awaitable[tuple[bool, str]]] | None = None
+    # wired by main.py -> gateway.ask_user_question:
+    # (channel_id, question, choices, asker_id) -> (ok, detail); the answer is
+    # PUBLIC to the agent (unlike ask_secret) and comes back in `detail`
+    ask_user: Callable[[str, str, list[str], str | None], Awaitable[tuple[bool, str]]] | None = None
 
 
 @dataclass(frozen=True)
@@ -241,6 +245,28 @@ async def _ask_secret(ctx: ToolContext, name: str, prompt: str) -> str:
             f"To use it, pass {{{{secret:{name}}}}} as the tool argument where the "
             "secret is needed — it is consumed by that one call. Never ask the "
             "user to type the value in chat.")
+
+
+async def _ask_user(ctx: ToolContext, question: str, choices: list[str] | None = None) -> str:
+    """Ask the user an open question mid-task via Discord buttons or a modal."""
+    question = str(question).strip()
+    if not question:
+        return "ERROR: question must not be empty"
+    choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
+    if len(choices) > 5:
+        return "ERROR: at most 5 choices are supported"
+    if ctx.ask_user is None:
+        return "ERROR: ask_user is not wired up (gateway offline or ask_user disabled)"
+    sess = current_tool_session()
+    if sess is None:
+        return "ERROR: cannot determine the current channel"
+    try:
+        ok, detail = await ctx.ask_user(sess.session_key, question, choices, sess.user_id)
+    except Exception as e:
+        return f"ERROR: ask_user failed: {type(e).__name__}: {e}"
+    if not ok:
+        return f"ERROR: {detail}"
+    return f"user answered: {detail}"
 
 
 # ---------- long-term memory ----------
@@ -542,6 +568,23 @@ class ToolRegistry:
                                 "description": "what you need, e.g. 'the GitHub API token'"}},
                  "required": ["name", "prompt"], "additionalProperties": False},
                 _ask_secret))
+        if t.ask_user:
+            self._add(Tool(
+                "ask_user",
+                "Ask the user a question mid-task through Discord buttons or a popup "
+                "form, then continue with their answer. Use it whenever a decision "
+                "or missing detail blocks you. Give 2-5 short `choices` when the "
+                "options are known; omit them for a free-text answer. The answer "
+                "comes back as normal text in the tool result.",
+                {"type": "object",
+                 "properties": {
+                     "question": {"type": "string",
+                                  "description": "what you need to know"},
+                     "choices": {"type": "array", "items": {"type": "string"},
+                                 "maxItems": 5,
+                                 "description": "2-5 button labels, e.g. ['approve', 'reject']; omit for free text"}},
+                 "required": ["question"], "additionalProperties": False},
+                _ask_user))
         if self.ctx.cfg.reminders.enabled and self.ctx.reminders is not None:
             self._add(Tool(
                 "remind",
