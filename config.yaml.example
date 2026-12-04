@@ -118,6 +118,8 @@ tools:
   ask_secret_timeout: 120  # seconds the user has to click + submit the popup
   ask_user: true           # ask_user tool: buttons/modal question mid-task
   ask_user_timeout: 180    # seconds the user has to answer an ask_user prompt
+  approve_tools: []        # tool names that need per-call user approval, e.g. [run_shell] (raw YAML only)
+  approve_timeout: 120     # seconds the user has to approve a gated tool call
   secret_ttl: 600          # seconds a stored secret stays valid (single use; restart to apply)
 
 skills: ["skills"]          # SKILL.md folders; drop a folder in, then /reload

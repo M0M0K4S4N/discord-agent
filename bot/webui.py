@@ -51,6 +51,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("tools", "ask_secret_timeout", "int", "Secret popup timeout (seconds)"),
     ("tools", "ask_user", "bool", "Tool: ask_user (buttons/modal question mid-task)"),
     ("tools", "ask_user_timeout", "int", "ask_user timeout (seconds)"),
+    ("tools", "approve_timeout", "int", "Tool approval timeout (seconds; list in tools.approve_tools via raw YAML)"),
     ("tools", "secret_ttl", "int", "Secret validity after submit (seconds, restart)"),
     ("identity", "system_file", "str", "SYSTEM.md path"),
     ("identity", "soul_file", "str", "SOUL.md path"),

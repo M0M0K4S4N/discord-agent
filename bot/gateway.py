@@ -278,6 +278,52 @@ class AskUserView(discord.ui.View):
         return True
 
 
+class ApproveView(discord.ui.View):
+    """Approve/deny buttons for a gated tool call (tools.approve_tools)."""
+
+    def __init__(self, tool_name: str, args_brief: str,
+                 asker_id: int | None, timeout: float) -> None:
+        super().__init__(timeout=timeout)
+        self.tool_name = tool_name
+        self.args_brief = args_brief
+        self.asker_id = asker_id
+        self.decided = asyncio.Event()
+        self.approved: bool | None = None
+        self.message: discord.Message | None = None  # set by request_approval
+        for button in self._buttons():
+            self.add_item(button)
+
+    def _buttons(self) -> list[discord.ui.Button]:
+        async def allow(interaction: discord.Interaction) -> None:
+            if not await self._check(interaction):
+                return
+            self.approved = True
+            self.decided.set()
+            await interaction.response.send_message("✅ อนุญาตแล้ว — บอทกำลังรันต่อ", ephemeral=True)
+
+        async def deny(interaction: discord.Interaction) -> None:
+            if not await self._check(interaction):
+                return
+            self.approved = False
+            self.decided.set()
+            await interaction.response.send_message("❌ ปฏิเสธแล้ว — บอทจะไม่รัน", ephemeral=True)
+
+        allow_btn = discord.ui.Button(label="✅ อนุญาต", style=discord.ButtonStyle.primary)
+        allow_btn.callback = allow
+        deny_btn = discord.ui.Button(label="❌ ปฏิเสธ", style=discord.ButtonStyle.danger)
+        deny_btn.callback = deny
+        return [allow_btn, deny_btn]
+
+    async def _check(self, interaction: discord.Interaction) -> bool:
+        if self.asker_id is not None and interaction.user.id != self.asker_id:
+            await interaction.response.send_message("คำขอนี้เป็นของคนอื่น", ephemeral=True)
+            return False
+        if self.decided.is_set():
+            await interaction.response.send_message("ตัดสินใจไปแล้ว", ephemeral=True)
+            return False
+        return True
+
+
 class ReactionState:
     """Reaction lifecycle on the user's message (discord.reactions).
 
@@ -479,6 +525,48 @@ class AgentBot(discord.Client):
         except discord.HTTPException:
             pass
         return True, view.answer or ""
+
+    async def request_approval(self, channel_id: str, tool_name: str,
+                               args_brief: str,
+                               asker_id: str | None) -> bool:
+        """Per-call approval for gated tools (tools.approve_tools).
+
+        Posts the call summary with approve/deny buttons; the tool runs only
+        when the asker presses approve before tools.approve_timeout.
+        """
+        try:
+            ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+        except (ValueError, RuntimeError, discord.HTTPException):
+            return False
+        if not isinstance(ch, discord.abc.Messageable):
+            return False
+        timeout = float(self.cfg.tools.approve_timeout)
+        view = ApproveView(str(tool_name), str(args_brief),
+                           int(asker_id) if asker_id else None, timeout)
+        note = (f"🛡 **ต้องการอนุมัติก่อนรัน** — `{tool_name}`\n"
+                f"args: `{args_brief[:300]}`")
+        try:
+            view.message = await ch.send(note, view=view)
+        except discord.HTTPException as e:
+            log.warning("approval prompt failed (%s) — denying %s", e, tool_name)
+            return False
+        try:
+            await asyncio.wait_for(view.decided.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับอนุมัติ",
+                                        view=None)
+            except discord.HTTPException:
+                pass
+            return False
+        try:
+            await view.message.edit(
+                content=note + ("\n✅ ได้รับอนุมัติ" if view.approved
+                                else "\n❌ ถูกปฏิเสธ"),
+                view=None)
+        except discord.HTTPException:
+            pass
+        return bool(view.approved)
 
     async def send_file_to_channel(self, channel_id: str, path: Path,
                                    caption: str = "") -> tuple[bool, str]:

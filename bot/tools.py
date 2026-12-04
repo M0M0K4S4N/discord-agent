@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -45,6 +47,10 @@ class ToolContext:
     # wired by main.py -> gateway.ask_user_secret:
     # (channel_id, name, prompt, asker_id) -> (ok, detail); the value goes straight
     # into the SecretStore, never through here
+    # wired by main.py -> gateway.request_approval when tools.approve_tools is
+    # non-empty: (channel_id, tool_name, args_brief, asker_id) -> True if the
+    # user pressed approve; the tool is NOT run before this returns True
+    approve: Callable[[str, str, str, str | None], Awaitable[bool]] | None = None
     ask_secret: Callable[[str, str, str, str | None], Awaitable[tuple[bool, str]]] | None = None
     # wired by main.py -> gateway.ask_user_question:
     # (channel_id, question, choices, asker_id) -> (ok, detail); the answer is
@@ -60,6 +66,7 @@ class ToolSession:
 
 
 _TOOL_SESSION: ContextVar[ToolSession | None] = ContextVar("tool_session", default=None)
+log = logging.getLogger("tools")
 
 
 def set_tool_session(session: ToolSession):
@@ -223,6 +230,15 @@ async def _send_file(ctx: ToolContext, path: str, caption: str = "") -> str:
     if not ok:
         return f"ERROR: could not send {p.name} ({detail})"
     return f"sent {p.name} ({p.stat().st_size} bytes) to the channel"
+
+
+def _brief_args(args: dict) -> str:
+    """Short single-line rendering of tool args for the approval prompt."""
+    try:
+        text = json.dumps(args, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        text = str(args)
+    return text[:200]
 
 
 async def _ask_secret(ctx: ToolContext, name: str, prompt: str) -> str:
@@ -843,9 +859,33 @@ class ToolRegistry:
             return f"ERROR: unknown tool '{name}'"
         if tool.admin_only and not is_admin:
             return "ERROR: this tool is admin-only"
+        if not await self._approved(name, args):
+            return f"ERROR: user declined or timed out — {name} was NOT executed"
         try:
             return str(await tool.handler(self.ctx, **args))
         except TypeError as e:
             return f"ERROR: bad arguments for {name}: {e}"
         except Exception as e:
             return f"ERROR: {type(e).__name__}: {e}"
+
+    async def _approved(self, name: str, args: dict) -> bool:
+        """Per-call approval gate for tools listed in tools.approve_tools.
+
+        No gateway hook or empty list -> always approve (feature off). A listed
+        tool without a wired hook is a config mistake -> refuse with ERROR.
+        """
+        listed = getattr(self.ctx.cfg.tools, "approve_tools", None) or []
+        if name not in listed:
+            return True
+        if self.ctx.approve is None:
+            log.warning("tool %s needs approval but gateway hook is missing", name)
+            return False
+        sess = current_tool_session()
+        brief = _brief_args(args)
+        try:
+            return bool(await self.ctx.approve(
+                sess.session_key if sess else "", name, brief,
+                sess.user_id if sess else None))
+        except Exception as e:
+            log.exception("approval hook failed for %s", name)
+            return False
