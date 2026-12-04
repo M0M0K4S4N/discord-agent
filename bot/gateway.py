@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -138,14 +139,27 @@ async def _referenced_context(message, target) -> str:
     return f"[replying to {author}: {body}]\n"
 
 
-async def build_message_payload(text: str, attachments, max_image_mb: int, max_images: int):
-    """Return OpenAI message content: a string, or multimodal parts with base64 images."""
+async def build_message_payload(text: str, attachments, max_image_mb: int,
+                                max_images: int, save_dir=None):
+    """Return OpenAI message content: a string, or multimodal parts with base64 images.
+
+    Non-image (and oversized) attachments are saved under ``save_dir`` when
+    given, and the note tells the model the path so it can read the file.
+    """
     notes: list[str] = []
     images = []
     max_bytes = max_image_mb * 1024 * 1024
     for att in attachments:
         if _looks_like_image(att) and att.size <= max_bytes and len(images) < max_images:
             images.append(att)
+        elif save_dir is not None:
+            saved = await _save_attachment(att, save_dir)
+            if saved:
+                notes.append(
+                    f"[attachment: {att.filename} saved to {saved} — "
+                    "read it with the read_file tool if the user asks about it]")
+            else:
+                notes.append(f"[attachment: {att.filename} (could not be saved)]")
         else:
             notes.append(f"[attachment: {att.filename}]")
     full_text = text + ("\n" + "\n".join(notes) if notes else "")
@@ -158,6 +172,27 @@ async def build_message_payload(text: str, attachments, max_image_mb: int, max_i
         ctype = att.content_type or "image/png"
         parts.append({"type": "image_url", "image_url": {"url": f"data:{ctype};base64,{b64}"}})
     return parts
+
+
+_MAX_SAVE_BYTES = 100 * 1024 * 1024  # hard cap for saved message attachments
+
+
+async def _save_attachment(att, save_dir) -> str | None:
+    """Persist a non-image attachment; return the path shown to the model."""
+    try:
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", att.filename or "file").strip("._") or "file"
+        if len(stem) > 80:
+            stem = stem[-80:]  # keep the extension tail
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = Path(save_dir) / f"{stamp}_{stem}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if att.size > _MAX_SAVE_BYTES:
+            return None
+        data = await att.read()
+        path.write_bytes(data)
+        return str(path)
+    except (OSError, discord.HTTPException):
+        return None
 
 
 class SecretModal(discord.ui.Modal):
@@ -833,7 +868,8 @@ class AgentBot(discord.Client):
             try:
                 payload = await build_message_payload(
                     text, message.attachments,
-                    self.cfg.discord.max_image_mb, self.cfg.discord.max_images)
+                    self.cfg.discord.max_image_mb, self.cfg.discord.max_images,
+                    save_dir=(ws / "uploads") if (ws := getattr(self.cfg, "workspace", None)) else None)
                 reply = await self.agent.run(str(target.id), payload, is_admin=is_admin,
                                              user_id=str(message.author.id))
             except Exception as e:
