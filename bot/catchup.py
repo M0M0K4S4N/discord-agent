@@ -190,9 +190,31 @@ class CatchupRunner:
 
         log.info("catch-up: %d missed message(s) in channel %s", len(fetched), key)
         prompt = build_prompt([render(m) for m in fetched], remaining)
-        reply = await self.g.agent.run(key, prompt)
-        for chunk in split_reply(reply):
-            await channel.send(chunk)
+        trail: Any = None
+        try:
+            trail = await channel.send(
+                f"🛰 catch-up — กำลังอ่านข้อความที่พลาดไป {len(fetched)} ข้อความ…")
+            reply = await self.g.agent.run(key, prompt)
+            first_msg = None
+            for chunk in split_reply(reply):
+                sent = await channel.send(chunk)
+                first_msg = first_msg or sent
+            if first_msg is not None:
+                try:
+                    await first_msg.add_reaction("✅")
+                except discord.HTTPException:
+                    pass
+            if trail is not None:
+                await trail.edit(
+                    content=f"🛰 catch-up — ตอบกลับข้อความที่พลาด {len(fetched)} ข้อความแล้ว ✅")
+        except Exception:
+            if trail is not None:
+                try:
+                    await trail.edit(
+                        content="🛰 catch-up — ล้มเหลว ⚠️ จะลองใหม่ในรอบถัดไป")
+                except discord.HTTPException:
+                    pass
+            raise
 
         # archive the missed messages verbatim + advance progress only after
         # a successful reply, so a failure retries on the next boot

@@ -44,7 +44,18 @@ class FakeChannel:
         return gen()
 
     async def send(self, text):
-        self.sent.append(text)
+        msg = SimpleNamespace(content=text, edits=[], reactions=[],
+                              add_reaction=None)
+        async def _react(r):
+            msg.reactions.append(r)
+        msg.add_reaction = _react
+        async def _edit(content=None, **kw):
+            msg.content = content
+            msg.edits.append(content)
+            return msg
+        msg.edit = _edit
+        self.sent.append(msg)
+        return msg
 
 
 class FakeThread:
@@ -111,6 +122,33 @@ def test_seed_on_first_run(tmp_path):
     assert runs == [] and ch.sent == []  # never replays old history
 
 
+def test_catchup_failure_marks_trail_and_retries(tmp_path):
+    hist = History(tmp_path / "h.db")
+    hist.catchup_set("42", "5")
+    msgs = [_mention(30)]
+    ch = FakeChannel(42, msgs)
+
+    runs = []
+
+    async def run(key, prompt, is_admin=False):
+        runs.append((key, prompt))
+        raise RuntimeError("llm down")
+
+    gw, _ = _gateway(hist)
+    gw.agent.run = run
+    try:
+        asyncio.run(CatchupRunner(gw)._process(ch, "mention"))
+        raised = False
+    except RuntimeError:
+        raised = True
+    assert raised
+    assert len(runs) == 1
+    assert ch.sent[0].content.startswith("🛰 catch-up")  # trail posted before the run
+    assert ch.sent[0].edits[-1].count("⚠️") == 1  # trail marked failed
+    assert len(ch.sent) == 1 and ch.sent[0].reactions == []  # no digest, no ✅ react
+    assert hist.catchup_last("42") == "5"  # progress NOT advanced -> retry next run
+
+
 def test_mention_digest_one_reply(tmp_path):
     hist = History(tmp_path / "h.db")
     hist.catchup_set("42", "5")
@@ -130,7 +168,10 @@ def test_mention_digest_one_reply(tmp_path):
     prompt = runs[0][1]
     assert "good morning" in prompt and "check this" in prompt
     assert "casual chat" not in prompt and "bot talking" not in prompt
-    assert ch.sent == ["digest reply"]  # exactly one message
+    assert ch.sent[0].content.startswith("🛰 catch-up")  # progress trail first
+    assert ch.sent[1].content == "digest reply"  # exactly one digest message
+    assert ch.sent[0].edits[-1].endswith("✅")
+    assert ch.sent[1].reactions == ["✅"]  # confirm react on the digest itself
     assert hist.catchup_last("42") == "40"
     hits = {r["session_key"] for r in hist.search("good morning")}
     assert "42" in hits  # missed messages archived with original content
