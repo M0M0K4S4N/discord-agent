@@ -1,4 +1,5 @@
 import asyncio
+import json
 from pathlib import Path
 
 from bot.agent import Agent
@@ -140,18 +141,20 @@ def test_tool_images_injected_for_vision(tmp_path):
     assert reply == "I see it"
     msgs = agent.sessions["s1"]
     assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool", "user", "assistant"]
-    parts = msgs[4]["content"]
-    assert "fake_shot" in parts[0]["text"]
-    assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
-    # the follow-up LLM call actually carried the image parts
+    # the session stores the note + file paths only — no base64 in history
+    assert msgs[4]["content"] == "[images returned by fake_shot — attached so you can see them]"
+    assert msgs[4]["image_paths"] == [str(png)]
+    raw = json.dumps(msgs)
+    assert "base64" not in raw
+    # the follow-up LLM call actually carried the image parts (hydrated at prompt time)
     assert any(isinstance(m.get("content"), list)
                and any(p["type"] == "image_url" for p in m["content"])
                for m in llm.seen[1][0])
 
 
-def test_image_parts_cap(tmp_path):
+def test_image_paths_cap(tmp_path):
     """At most 3 images per tool call; missing files are skipped, not errors."""
-    from bot.agent import _image_parts
+    from bot.agent import _image_paths
 
     paths = []
     for i in range(5):
@@ -159,5 +162,6 @@ def test_image_parts_cap(tmp_path):
         p.write_bytes(b"x")
         paths.append(p)
     marks = " ".join(f"[image saved: {p} (1 bytes)]" for p in paths)
-    parts = _image_parts(marks + " [image saved: /nonexistent/x.png (1 bytes)]")
-    assert len(parts) == 3
+    got = _image_paths(marks + " [image saved: /nonexistent/x.png (1 bytes)]")
+    assert len(got) == 3
+    assert all(Path(g).is_file() for g in got)

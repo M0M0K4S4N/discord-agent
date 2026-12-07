@@ -7,6 +7,7 @@ import json
 import logging
 import mimetypes
 import re
+import time
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -34,12 +35,29 @@ _MAX_TOOL_IMAGES = 3            # images injected back into the prompt per tool 
 _MAX_TOOL_IMAGE_BYTES = 8 * 1024 * 1024
 
 
-def _image_parts(tool_output: str) -> list[dict]:
-    """Tool-role messages cannot carry images (OpenAI format), but MCP image blocks
-    are saved to disk by the bridge — hand them to the model as user-message parts."""
-    out: list[dict] = []
+def _image_paths(tool_output: str) -> list[str]:
+    """Extract image paths from [image saved: …] markers the bridge leaves in tool output.
+
+    At most _MAX_TOOL_IMAGES paths, each capped at _MAX_TOOL_IMAGE_BYTES; missing
+    files are skipped, not errors. Paths only — bytes stay on disk.
+    """
+    out: list[str] = []
     for marked in _IMAGE_MARKER_RE.findall(tool_output)[:_MAX_TOOL_IMAGES]:
         raw = marked.rsplit(" (", 1)[0]  # drop the "(N bytes)" suffix the bridge appends
+        p = Path(raw)
+        try:
+            if not p.is_file() or p.stat().st_size > _MAX_TOOL_IMAGE_BYTES:
+                continue
+        except OSError:
+            continue
+        out.append(str(p))
+    return out
+
+
+def _parts_from_paths(paths: list[str]) -> list[dict]:
+    """Turn image files into OpenAI image_url parts (base64) — prompt-time only."""
+    out: list[dict] = []
+    for raw in paths[:_MAX_TOOL_IMAGES]:
         p = Path(raw)
         try:
             if not p.is_file() or p.stat().st_size > _MAX_TOOL_IMAGE_BYTES:
@@ -119,11 +137,35 @@ class Agent:
                 try:
                     data = json.loads(f.read_text(encoding="utf-8"))
                     if isinstance(data, list) and data:
+                        if self._strip_legacy_images(data):
+                            log.info("stripped embedded base64 images from restored session %s", key)
                         self.sessions[key] = data
                         log.info("restored session %s (%d messages)", key, len(data))
                 except Exception:
                     log.warning("could not restore session %s; starting fresh", key)
         return self.sessions.setdefault(key, [])
+
+    @staticmethod
+    def _strip_legacy_images(msgs: list[dict]) -> bool:
+        """Older builds embedded base64 image_url parts in session history —
+        each one is ~MB of dead weight in RAM, on disk and in every prompt.
+        Replace them with a text note (the pixels are unrecoverable from a
+        data URL we choose to drop, so capture again to view)."""
+        changed = False
+        for m in msgs:
+            c = m.get("content")
+            if not isinstance(c, list):
+                continue
+            imgs = [p for p in c if isinstance(p, dict) and p.get("type") == "image_url"]
+            if not imgs:
+                continue
+            texts = [p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text"]
+            text = "\n".join(t for t in texts if t)
+            m["content"] = (text + "\n" if text else "") + \
+                f"[{len(imgs)} image(s) removed from history — run the tool again to see them]"
+            m.pop("image_paths", None)
+            changed = True
+        return changed
 
     def _save(self, key: str) -> None:
         f = self._session_file(key)
@@ -131,6 +173,62 @@ class Agent:
             return
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(self.sessions[key], ensure_ascii=False), encoding="utf-8")
+
+    def _hydrate(self, msgs: list[dict]) -> list[dict]:
+        """Prompt payload for the LLM: re-attach image FILES for the most recent
+        image-bearing message only. The session keeps paths, never bytes, so a
+        screenshot costs RAM once — at capture time — instead of living in every
+        later prompt; older image messages age into their text note."""
+        idx = max((i for i, m in enumerate(msgs) if m.get("image_paths")), default=None)
+        if idx is None:
+            return msgs
+        parts = _parts_from_paths(msgs[idx]["image_paths"])
+        if not parts:
+            return msgs
+        h = dict(msgs[idx])
+        h["content"] = [{"type": "text", "text": msgs[idx]["content"]}] + parts
+        h.pop("image_paths", None)
+        out = list(msgs)
+        out[idx] = h
+        return out
+
+    def _store_user_images(self, user_text: str | list) -> tuple[str | list, list[str]]:
+        """Split multimodal user content into (text, saved-image-paths). Base64
+        never enters the session: bytes go to workspace/uploads and the message
+        keeps only their paths. Without a workspace (minimal fakes) the parts
+        pass through inline — the legacy behavior."""
+        if not isinstance(user_text, list):
+            return user_text, []
+        ws = getattr(getattr(self.registry, "ctx", None), "workspace", None)
+        if ws is None:
+            return user_text, []
+        texts: list[str] = []
+        paths: list[str] = []
+        for i, part in enumerate(user_text):
+            if not isinstance(part, dict):
+                texts.append(str(part))
+                continue
+            if part.get("type") == "text":
+                texts.append(part.get("text", ""))
+                continue
+            if part.get("type") != "image_url":
+                continue
+            url = (part.get("image_url") or {}).get("url", "")
+            if not url.startswith("data:"):
+                continue
+            try:
+                head, b64 = url.split(",", 1)
+                mime = head[5:].split(";", 1)[0] or "image/png"
+                ext = mimetypes.guess_extension(mime) or ".png"
+                saved = ws / "uploads"
+                saved.mkdir(parents=True, exist_ok=True)
+                path = saved / f"{time.strftime('%Y%m%d-%H%M%S')}_attached_{i}{ext}"
+                path.write_bytes(base64.b64decode(b64))
+                paths.append(str(path))
+            except Exception:
+                log.warning("could not preserve an attached image")
+        text = "\n".join(t for t in texts if t) or ("(images attached)" if paths else "")
+        return text, paths
 
     def _log_msg(self, key: str, m: dict) -> None:
         """Append one conversation message to the permanent history log (if enabled)."""
@@ -160,11 +258,23 @@ class Agent:
 
     @staticmethod
     def _estimate_tokens(msgs: list[dict]) -> int:
-        """Rough chars/4 estimate, used until the first real usage arrives."""
+        """Rough chars/4 estimate, used until the first real usage arrives.
+
+        Image-bearing messages count their file bytes (base64 inflates them
+        ~4/3x, tokens ~= bytes/3), otherwise a prompt full of screenshots would
+        look tiny to the estimator and never trigger compaction.
+        """
         chars = 0
-        for m in msgs:
+        img_idx = max((i for i, m in enumerate(msgs) if m.get("image_paths")), default=-1)
+        for i, m in enumerate(msgs):
             c = m.get("content")
             chars += len(c) if isinstance(c, str) else len(flatten_content(c))
+            if i == img_idx:
+                for p in m.get("image_paths", []):
+                    try:
+                        chars += Path(p).stat().st_size * 4 // 3
+                    except OSError:
+                        pass
         return chars // 4
 
     @staticmethod
@@ -179,13 +289,15 @@ class Agent:
     async def _maybe_compact(self, key: str, msgs: list[dict]) -> None:
         """Fire the compactor once the prompt passes threshold * context_length.
 
-        Prefers the real prompt-token count reported by the API on the previous
-        call; falls back to a chars/4 estimate for the first turn.
+        Prefers the larger of the real prompt-token count reported by the API
+        on the previous call and the local estimate: vision endpoints often
+        undercount image bytes, which would let a screenshot-heavy session
+        dodge compaction forever.
         """
         cfg = self.compression
         if len(msgs) < 6:
             return
-        usage = self._last_usage.get(key) or self._estimate_tokens(msgs)
+        usage = max(self._last_usage.get(key) or 0, self._estimate_tokens(msgs))
         if usage < cfg.threshold * cfg.context_length:
             return
         await self._compact(key, msgs)
@@ -334,7 +446,11 @@ class Agent:
             msgs[0]["content"] = sys_prompt
         else:
             msgs.insert(0, {"role": "system", "content": sys_prompt})
-        msgs.append({"role": "user", "content": user_text})
+        content, img_paths = self._store_user_images(user_text)
+        um: dict = {"role": "user", "content": content}
+        if img_paths:
+            um["image_paths"] = img_paths
+        msgs.append(um)
         self._log_msg(session_key, msgs[-1])
         self._trim(msgs)
         if self.compression is not None:
@@ -344,7 +460,7 @@ class Agent:
         token = set_tool_session(ToolSession(session_key, user_id))
         try:
             for _ in range(self.cfg.max_tool_iterations):
-                result = await self.llm.chat(msgs, tools)
+                result = await self.llm.chat(self._hydrate(msgs), tools)
                 if result.prompt_tokens is not None:
                     self._last_usage[session_key] = result.prompt_tokens
                 if cs is not None:
@@ -398,17 +514,16 @@ class Agent:
                                 "content": out[: self.cfg.max_tool_output_chars]}
                     msgs.append(tool_msg)
                     self._log_msg(session_key, tool_msg)
-                    imgs = _image_parts(out)
-                    if imgs:
-                        im = {"role": "user", "content": (
-                            [{"type": "text",
-                              "text": f"[images returned by {tc.name} — attached so you can see them]"}]
-                            + imgs)}
+                    paths = _image_paths(out)
+                    if paths:
+                        im = {"role": "user",
+                              "content": f"[images returned by {tc.name} — attached so you can see them]",
+                              "image_paths": paths}
                         msgs.append(im)
                         self._log_msg(session_key, im)
             # Tool budget exhausted: one final call with tools disabled so the
             # user still gets a real answer built from what was gathered.
-            result = await self.llm.chat(msgs, None)
+            result = await self.llm.chat(self._hydrate(msgs), None)
             reply = (strip_markup(result.content or "").strip()
                      or "(stopped: too many tool iterations)")
             msgs.append({"role": "assistant", "content": reply})

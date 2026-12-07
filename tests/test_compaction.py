@@ -57,13 +57,14 @@ def test_auto_compaction_on_high_usage(tmp_path):
 
 def test_below_threshold_no_compaction(tmp_path):
     agent, llm = _make(tmp_path, [LLMResult(content="ok")],
-                       CompressionCfg(context_length=100, threshold=0.5))
+                       CompressionCfg(context_length=10_000, threshold=0.5))
     agent.sessions["s"] = [m for i in range(15)
                            for m in ({"role": "user", "content": f"m{i}"},
                                      {"role": "assistant", "content": f"a{i}"})]
-    agent._last_usage["s"] = 10  # well below threshold * context_length
+    agent._last_usage["s"] = 10  # real usage well below threshold * context_length
     asyncio.run(agent.run("s", "hello"))
-    assert llm.summary_prompts == []  # never fired
+    assert llm.summary_prompts == []  # never fired — real usage and the
+    # chars/4 estimate (incl. system prompt) both stay under the 5,000-token line
     assert not any((isinstance(m.get("content"), str)
                     and m["content"].startswith(COMPACTION_MARKER))
                    for m in agent.sessions["s"])
