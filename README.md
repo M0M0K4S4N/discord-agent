@@ -24,6 +24,37 @@ Lightweight self-hosted Discord agent gateway, Hermes-style:
 No queue, no server: sessions are plain JSON files, memory is a markdown file, and the only
 database is the optional single-file SQLite history log.
 
+## Deploy with Docker Compose
+
+Requires Docker Engine with the Compose plugin (or Docker Desktop). No host Python,
+Node.js, or browser install needed. The image bundles React Admin, Chromium, and
+`agent-browser` registered as a built-in MCP server with the core tool profile.
+
+1. Copy `.env.example` to `.env` on a fresh install. If `.env` already exists, add
+   the missing variables without overwriting it. Set `DISCORD_BOT_TOKEN`, your
+   numeric `YUME_DISCORD_USER_ID`, and `YUME_WEBUI_TOKEN` (generate one with
+   `openssl rand -hex 32`). Enable **Message Content Intent** in the Discord
+   Developer Portal. Stop any existing instance using the same bot token first.
+2. Set `YUME_LLM_BASE_URL`, `YUME_LLM_MODEL`, and `LLM_API_KEY` for your
+   OpenAI-compatible provider as needed. Default URL is
+   `http://host.docker.internal:20128/v1`; it must be reachable from the container.
+   On Linux, a host service listening only on `127.0.0.1` is not reachable via the
+   host gateway. Use a reachable address and firewall it appropriately.
+3. Run `docker compose up -d --build`. Check `docker compose ps` and
+   `docker compose logs -f yume`. Open <http://localhost:8321/admin/> and sign in
+   with `YUME_WEBUI_TOKEN`. If the host port is taken, set `YUME_PORT` in `.env`.
+   Compose binds to loopback by default; keep it private or use a trusted HTTPS
+   reverse proxy. Only the configured Discord user is allowed on a fresh install.
+
+Config, editable skills, identity, workspace, plugins, and SQLite state are saved
+in the `data` volume. Settings from `YUME_DISCORD_USER_ID`, `YUME_WEBUI_TOKEN`,
+`YUME_LLM_BASE_URL`, and `YUME_LLM_MODEL` seed only the first launch. After setup,
+change persisted settings in Admin, then restart if required. `.env` changes to
+runtime credentials require container recreation (`docker compose up -d`). Fresh
+volumes seed bundled skills and the hello plugin; upgrades do not overwrite edits.
+Run `docker compose up -d --build` again to update; back up the `data` volume and
+`.env` separately. Do not run `docker compose down -v` if you want to keep data.
+
 ## Quick start
 
 ```bash
