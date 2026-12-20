@@ -15,6 +15,7 @@ discord:
   allow_guilds: []             # guild ids; empty = every guild the bot is in
   allow_users: []              # user ids allowed to talk; empty = everyone
   admin_users: []              # your Discord user id, for /reload and run_shell
+  change_notice_channel_id: ""  # Admin memory/config saves; set a Discord channel or thread ID
   admin_commands: [stats, search, compact, plugins, reload]
   # ^ slash commands only admin_users may run; pick any of
   #   skills, tools, reset, stats, search, compact, plugins, reload

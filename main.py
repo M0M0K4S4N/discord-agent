@@ -107,6 +107,7 @@ def main() -> None:
 
     bot = AgentBot(cfg, cfg_path, agent, skills, registry, mcp)
     bot.dashboard = dash
+    registry.ctx.memory_notice = bot.notify_memory
     if reminders is not None:
         reminders.sender = bot.send_to_channel  # delivery once the gateway is connected
         reminders.agent = bot.run_scheduled  # action='agent' schedules run one agent turn

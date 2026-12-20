@@ -14,6 +14,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from aiohttp import web
@@ -39,6 +40,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("discord", "message_content_intent", "bool", "Message content intent"),
     ("discord", "max_image_mb", "int", "Max image size (MB)"),
     ("discord", "max_images", "int", "Max images per message"),
+    ("discord", "change_notice_channel_id", "str", "Admin save notifications (Discord channel or thread ID)"),
     ("discord", "admin_commands", "list", "Admin-only slash commands"),
     ("llm", "base_url", "str", "LLM base URL"),
     ("llm", "model", "str", "Model"),
@@ -923,8 +925,8 @@ def apply_form(text: str, values: dict) -> str:
     return text
 
 
-def validate_and_write(cfg_path: Path, new_text: str) -> None:
-    """Validate new YAML fully (parse + load into dataclasses) before replacing the file."""
+def validate_and_write(cfg_path: Path, new_text: str) -> bool:
+    """Validate new YAML, then replace the file only if its bytes changed."""
     data = yaml.safe_load(new_text)
     if not isinstance(data, dict):
         raise ValueError("config must be a YAML mapping")
@@ -936,7 +938,13 @@ def validate_and_write(cfg_path: Path, new_text: str) -> None:
         raise ValueError(str(e)) from e
     finally:
         tmp.unlink(missing_ok=True)
-    cfg_path.write_text(new_text, encoding="utf-8")
+    try:
+        if cfg_path.read_bytes() == new_text.encode("utf-8"):
+            return False
+    except FileNotFoundError:
+        pass
+    replace_text(cfg_path, new_text)
+    return True
 
 
 class WebUI:
@@ -1039,14 +1047,18 @@ class WebUI:
             state = self._editor_state(path)
             if body.get("revision") != state["revision"]:
                 return web.json_response({"error": "File changed. Copy your draft before reloading."}, status=409)
-            if body["content"] != state["content"]:
+            changed = body["content"] != state["content"]
+            if changed:
                 if kind != "memory":
                     other = self._editor_target("soul" if kind == "system" else "system")
                     self._editor_state(other)  # validate both files before saving and applying
                 replace_text(path, body["content"])
                 if kind != "memory":
                     self.gateway.agent.identity.reload()
-            return web.json_response(self._editor_state(path), headers={"Cache-Control": "no-store"})
+            saved = self._editor_state(path)
+            if changed and kind == "memory":
+                await self._notify_change("memory")
+            return web.json_response(saved, headers={"Cache-Control": "no-store"})
         except (OSError, UnicodeError):
             return web.json_response({"error": "Cannot save the configured UTF-8 file"}, status=400)
         except ValueError:
@@ -1229,6 +1241,11 @@ class WebUI:
                                   "revision": hashlib.sha256(raw.encode("utf-8")).hexdigest()},
                                  headers={"Cache-Control": "no-store"})
 
+    async def _notify_change(self, kind: Literal["memory", "config"]) -> None:
+        notify = getattr(self.gateway, "notify_change", None)
+        if notify is not None:
+            await notify(kind)
+
     async def _save_raw(self, request: web.Request) -> web.Response:
         try:
             body = await request.json()
@@ -1237,10 +1254,12 @@ class WebUI:
                 current = cfg_path.read_text(encoding="utf-8")
                 if body["revision"] != hashlib.sha256(current.encode("utf-8")).hexdigest():
                     return web.json_response({"error": "Configuration changed on disk. Copy your draft before reading from disk."}, status=409)
-            validate_and_write(cfg_path, str(body.get("raw", "")))
+            changed = validate_and_write(cfg_path, str(body.get("raw", "")))
         except Exception as e:
             return self._json_error(e)
-        log.info("webui: config rewritten via raw editor")
+        if changed:
+            log.info("webui: config rewritten via raw editor")
+            await self._notify_change("config")
         return web.json_response({"ok": True})
 
     async def _save_form(self, request: web.Request) -> web.Response:
@@ -1248,10 +1267,12 @@ class WebUI:
             body = await request.json()
             cfg_path = Path(self.gateway.cfg_path)
             new_text = apply_form(cfg_path.read_text(encoding="utf-8"), body.get("values") or {})
-            validate_and_write(cfg_path, new_text)
+            changed = validate_and_write(cfg_path, new_text)
         except Exception as e:
             return self._json_error(e)
-        log.info("webui: config updated via form")
+        if changed:
+            log.info("webui: config updated via form")
+            await self._notify_change("config")
         return web.json_response({"ok": True})
 
     async def _reload(self, request: web.Request) -> web.Response:

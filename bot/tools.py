@@ -24,6 +24,7 @@ from .mcp_bridge import MCPManager
 from .reminders import Reminders
 from .secrets import SECRET_NAME_RE, SecretStore
 from .skills import SkillRegistry
+from .text_files import replace_text
 
 if TYPE_CHECKING:
     from .plugins import PluginManager
@@ -56,6 +57,7 @@ class ToolContext:
     # (channel_id, question, choices, asker_id) -> (ok, detail); the answer is
     # PUBLIC to the agent (unlike ask_secret) and comes back in `detail`
     ask_user: Callable[[str, str, list[str], str | None], Awaitable[tuple[bool, str]]] | None = None
+    memory_notice: Callable[[str], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -300,8 +302,16 @@ async def _memory_read(ctx: ToolContext) -> str:
 
 async def _memory_write(ctx: ToolContext, content: str) -> str:
     p = _memory_path(ctx)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content, encoding="utf-8")
+    try:
+        old = p.read_bytes()
+    except FileNotFoundError:
+        old = None
+    if old == content.encode("utf-8"):
+        return "memory unchanged"
+    replace_text(p, content)
+    sess = current_tool_session()
+    if sess is not None and ctx.memory_notice is not None:
+        await ctx.memory_notice(sess.session_key)
     return f"memory saved ({len(content)} chars)"
 
 

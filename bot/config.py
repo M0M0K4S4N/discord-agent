@@ -33,6 +33,7 @@ class DiscordCfg:
         default_factory=lambda: ["stats", "search", "compact", "plugins", "reload"])
     max_image_mb: int = 8  # larger image attachments are skipped (filename only)
     max_images: int = 3    # images beyond this per message are skipped (filename only)
+    change_notice_channel_id: str = ""  # Admin saves only; blank disables these notices
 
 
 # Every slash command the gateway registers; discord.admin_commands is a subset.
@@ -266,6 +267,17 @@ def load_config(path: str | Path) -> Config:
     dash = DashboardCfg(**_pick(DashboardCfg, _section(data, "dashboard")))
     discord = DiscordCfg(**_pick(DiscordCfg, d_data))
     discord.admin_commands = resolve_admin_commands(discord.admin_commands)
+    channel_id = discord.change_notice_channel_id
+    if channel_id is None:
+        channel_id = ""
+    if type(channel_id) is int:
+        channel_id = str(channel_id)
+    if not isinstance(channel_id, str) or (channel_id and (
+        not channel_id.isascii() or not channel_id.isdecimal()
+        or len(channel_id) > 20 or not 0 < int(channel_id) < 2**64
+    )):
+        raise ValueError("discord.change_notice_channel_id must be blank or a numeric Discord ID")
+    discord.change_notice_channel_id = channel_id
 
     return Config(
         bot_token=token,

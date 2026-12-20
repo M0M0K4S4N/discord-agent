@@ -129,6 +129,14 @@ agent updates it via `memory_read` / `memory_write`. Set `memory.enabled: false`
 tools and the injection. Unlike session history, memory survives `/reset` and restarts — clear it
 by deleting the file.
 
+A changed `memory_write` posts **🧠 Memory updated** in its Discord conversation. To also
+receive notices for saves from Admin, set `discord.change_notice_channel_id` to a Discord
+channel or thread ID in Config (or Raw YAML), then reload the bot. Admin memory saves use
+the same 🧠 notice; Config and Raw YAML saves post **⚙️ Config saved**. Use a private
+destination the bot can write to. Notices never include file contents or config values.
+Unchanged or failed saves do not post. Reload alone and edits made outside these save
+paths do not post.
+
 ## Sessions on disk
 
 With `sessions.enabled: true` each channel's history is written to `state/<channel>.json` after

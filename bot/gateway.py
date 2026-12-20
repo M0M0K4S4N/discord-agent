@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
@@ -481,6 +481,25 @@ class AgentBot(discord.Client):
             return True
         except discord.HTTPException:
             return False
+
+    async def notify_change(self, kind: Literal["memory", "config"],
+                            channel_id: str | None = None) -> None:
+        """Post a content-free receipt after a save, not a config reload."""
+        message = ("🧠 **Memory updated**" if kind == "memory" else
+                   "⚙️ **Config saved** — reload or restart to apply changes.")
+        target = channel_id if channel_id is not None else self.cfg.discord.change_notice_channel_id
+        if not target:
+            return
+        try:
+            async with asyncio.timeout(3):
+                if await self.send_to_channel(target, message):
+                    return
+        except Exception:
+            pass  # delivery is best-effort and must not turn a successful save into an error
+        log.warning("Could not deliver %s change notice", kind)
+
+    async def notify_memory(self, channel_id: str) -> None:
+        await self.notify_change("memory", channel_id)
 
     async def ask_user_secret(self, channel_id: str, name: str, prompt: str,
                               asker_id: str | None) -> tuple[bool, str]:

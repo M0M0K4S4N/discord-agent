@@ -496,8 +496,10 @@ class Agent:
                 msgs.append(am)
                 self._log_msg(session_key, am)
                 for tc in result.tool_calls:
-                    log.info("tool call: %s(%s)", tc.name, json.dumps(tc.arguments)[:200])
-                    call_line = f"🔧 {tc.name}({_args_brief(tc.arguments)}) …"
+                    args_brief = ("[redacted]" if tc.name == "memory_write"
+                                  else _args_brief(tc.arguments))
+                    log.info("tool call: %s(%s)", tc.name, args_brief)
+                    call_line = f"🔧 {tc.name}({args_brief}) …"
                     await self._progress("call", call_line)
                     args, missing = expand_secrets(tc.arguments, self.registry.ctx.secrets)
                     if missing:
@@ -508,8 +510,10 @@ class Agent:
                     if cs is not None:
                         cs.tool(tc.name)
                     mark = "⚠️" if out.startswith("ERROR") else "✅"
+                    result_brief = ("[redacted]" if tc.name == "memory_read"
+                                    else _result_brief(out))
                     await self._progress(
-                        "result", f"🔧 {tc.name}({_args_brief(tc.arguments)}) {mark} {_result_brief(out)}")
+                        "result", f"🔧 {tc.name}({args_brief}) {mark} {result_brief}")
                     tool_msg = {"role": "tool", "tool_call_id": tc.id,
                                 "content": out[: self.cfg.max_tool_output_chars]}
                     msgs.append(tool_msg)
