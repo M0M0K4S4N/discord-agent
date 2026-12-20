@@ -14,3 +14,7 @@ web/node_modules/
 admin/node_modules/
 admin/dist/
 state/*.json
+state/*.json.imported
+/plugins/kumamon_status/data/down_state.json
+/thairath*.png
+/thairath*.jpg
