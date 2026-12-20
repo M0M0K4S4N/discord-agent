@@ -1,4 +1,0 @@
-api_version: 1
-entry: main.py
-name: sanook_news
-description: Fetches the latest headlines from sanook.com by scraping its news page.

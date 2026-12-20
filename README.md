@@ -262,7 +262,10 @@ The agent can **write plugins itself**: ask it for a capability and it uses
 `plugin_create` (files are syntax-checked before writing, hot-loaded, and any
 `SyntaxError`/traceback comes back to the model so it can fix and retry),
 `plugin_read`, `plugin_list`, `plugin_reload`, `plugin_delete`.
-`plugins/hello/` is a bundled template the agent starts from.
+`plugins/hello/` is a bundled template the agent starts from. Custom plugins
+under `plugins/` are local deployment files, not tracked in Git. For Docker,
+install them in the persisted `/data/plugins/` directory rather than baking them
+into the image.
 
 ```python
 # plugins/<name>/main.py — must define class Plugin

@@ -15,6 +15,10 @@ admin/node_modules/
 admin/dist/
 state/*.json
 state/*.json.imported
-/plugins/kumamon_status/data/down_state.json
+/plugins/*
+!/plugins/hello/
+/plugins/hello/*
+!/plugins/hello/main.py
+!/plugins/hello/plugin.yaml
 /thairath*.png
 /thairath*.jpg
