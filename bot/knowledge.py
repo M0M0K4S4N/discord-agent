@@ -15,6 +15,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .text_files import replace_text
+
 log = logging.getLogger("knowledge")
 
 IMPORT_SUFFIXES = {".md", ".txt"}
@@ -73,9 +75,52 @@ class KnowledgeStore:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(docs)")}
+        if "category" not in columns:
+            self.conn.execute("ALTER TABLE docs ADD COLUMN category TEXT NOT NULL DEFAULT ''")
+        if "curated" not in columns:
+            self.conn.execute("ALTER TABLE docs ADD COLUMN curated INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     # ---------- writes ----------
+
+    def save_managed(self, doc_id: int | None, title: str, content: str,
+                     tags: str, category: str) -> dict:
+        """Save a UI edit; imported content stays backed by its original file."""
+        title, tags, category = title.strip(), tags.strip(), category.strip()
+        if not title or not content.strip():
+            raise ValueError("Title and content are required")
+        if len(content) > self.max_doc_chars:
+            raise ValueError(f"Content exceeds {self.max_doc_chars} characters")
+        if len(title) > 200 or len(tags) > 500 or len(category) > 120:
+            raise ValueError("Title, tags or category is too long")
+        now = _now()
+        with self.conn:
+            if doc_id is None:
+                cur = self.conn.execute(
+                    "INSERT INTO docs (title, content, tags, category, curated, content_hash, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+                    (title, content, tags, category, _hash(content.strip()), now, now))
+                doc_id = cur.lastrowid
+            else:
+                old = self.get(doc_id)
+                if old is None:
+                    raise KeyError(doc_id)
+                if old["content"] != content:
+                    path = self._imported_path(old["source"])
+                    if path is not None:
+                        if path.read_text(encoding="utf-8", errors="replace").strip() != old["content"].strip():
+                            raise ValueError("Source file changed or exceeds the import limit. Re-import before editing.")
+                        replace_text(path, content)
+                self.conn.execute(
+                    "UPDATE docs SET title=?, content=?, tags=?, category=?, curated=1, content_hash=?, "
+                    "updated_at=? WHERE id=?",
+                    (title, content, tags, category, _hash(content.strip()), now, doc_id))
+        assert doc_id is not None
+        doc = self.get(doc_id)
+        assert doc is not None
+        return doc
+
 
     def add(self, title: str, content: str, source: str = "", tags: str = "") -> int:
         """Insert a doc, or update in place when `source` already exists. Returns id."""
@@ -155,13 +200,16 @@ class KnowledgeStore:
                 source = str(path)
                 h = _hash(text.strip())
                 row = self.conn.execute(
-                    "SELECT content_hash FROM docs WHERE source = ?", (source,)).fetchone()
+                    "SELECT content_hash, title, tags, curated FROM docs WHERE source = ?", (source,)).fetchone()
                 if row and row["content_hash"] == h:
                     skipped += 1
                     continue
                 m = _HEADING_RE.search(text)
                 title = m.group(1).strip() if m else path.stem
-                self.add(title, text, source=source)
+                if row and row["curated"]:
+                    self.add(row["title"], text, source=source, tags=row["tags"])
+                else:
+                    self.add(title, text, source=source)
                 if row:
                     updated += 1
                 else:
@@ -208,6 +256,20 @@ class KnowledgeStore:
                 "WHERE title LIKE ? OR tags LIKE ? OR content LIKE ? "
                 "ORDER BY updated_at DESC LIMIT ?", (like, like, like, limit)).fetchall()
         return [dict(r) for r in rows]
+
+    def browse(self, query: str, category: str | None, limit: int, offset: int) -> dict:
+        where = "WHERE (? IS NULL OR category = ?) AND " \
+                "instr(lower(title || ' ' || tags || ' ' || content), lower(?)) > 0"
+        params = (category, category, query.strip())
+        rows = self.conn.execute(
+            "SELECT id, title, source, tags, category, updated_at FROM docs " + where +
+            " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?", (*params, limit, offset))
+        docs = [dict(row) for row in rows]
+        total = self.conn.execute("SELECT count(*) FROM docs " + where, params).fetchone()[0]
+        groups = self.conn.execute(
+            "SELECT category, count(*) AS count FROM docs GROUP BY category ORDER BY category COLLATE NOCASE")
+        return {"docs": docs, "total": total, "categories": [dict(row) for row in groups],
+                "limit": limit, "max_doc_chars": self.max_doc_chars}
 
     def get_by_source(self, source: str) -> dict | None:
         row = self.conn.execute("SELECT * FROM docs WHERE source = ?", (source,)).fetchone()

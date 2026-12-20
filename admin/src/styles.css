@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-background: #fcfcfb;
+  --color-foreground: #222620;
+  --color-primary: #2b4a3a;
+  --color-primary-foreground: #fff;
+  --color-secondary: #edf0eb;
+  --color-secondary-foreground: #29382e;
+  --color-muted: #edf0eb;
+  --color-muted-foreground: #5b655d;
+  --color-accent: #e8ede7;
+  --color-accent-foreground: #27392f;
+  --color-border: #dfe4dd;
+  --color-input: #cfd7cf;
+  --color-ring: #568368;
+  --color-destructive: #a52e28;
+  --color-popover: #fff;
+  --color-popover-foreground: #222620;
+}
+
+@layer components {
+  .page-heading { @apply mb-8 flex flex-wrap items-start justify-between gap-3 border-b border-border pb-5; }
+  .page-heading h1 { @apply text-3xl font-semibold tracking-tight; }
+  .page-heading p { @apply mt-1 text-sm text-muted-foreground; }
+  .section-heading { @apply border-b border-border pb-2 text-xs font-semibold tracking-wider text-muted-foreground uppercase; }
+}
+
+@layer base {
+  body { @apply m-0 bg-background text-foreground antialiased; }
+  button:not(:disabled), summary { cursor: pointer; }
+}

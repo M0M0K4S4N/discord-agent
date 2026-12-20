@@ -48,7 +48,7 @@ class SkillRegistry:
     def _parse(self, path: Path) -> Skill | None:
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
             log.warning("cannot read %s: %s", path, e)
             return None
         meta: dict = {}

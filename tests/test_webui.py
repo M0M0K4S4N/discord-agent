@@ -7,6 +7,7 @@ import pytest
 import yaml
 from aiohttp import web
 
+from bot import webui
 from bot.webui import WebUI, apply_form, set_yaml_value, validate_and_write
 
 SAMPLE = """\
@@ -66,6 +67,7 @@ def test_validate_and_write(tmp_path, monkeypatch):
 
 
 def test_server_roundtrip_and_auth(tmp_path, monkeypatch):
+    monkeypatch.setattr(webui, "ADMIN_DIST", tmp_path / "missing-build")
     monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(SAMPLE, encoding="utf-8")
@@ -106,12 +108,17 @@ def test_server_roundtrip_and_auth(tmp_path, monkeypatch):
                 async with s.get(f"{base}/api/config", headers=hdr) as r:
                     j = await r.json()
                     assert j["values"]["llm"]["model"] == "auto"
+                    assert r.headers["Cache-Control"] == "no-store"
+                    revision = j["revision"]
                 async with s.post(f"{base}/api/config", headers=hdr, json={"raw": "x: ["}) as r:
                     assert r.status == 400  # bad yaml refused
                 async with s.post(f"{base}/api/config/form", headers=hdr,
                                   json={"values": {"llm": {"model": "llama3"},
                                                    "stats": {"enabled": False}}}) as r:
                     assert r.status == 200
+                async with s.post(f"{base}/api/config", headers=hdr,
+                                  json={"raw": SAMPLE, "revision": revision}) as r:
+                    assert r.status == 409
                 on_disk = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
                 assert on_disk["llm"]["model"] == "llama3"
                 assert on_disk["stats"]["enabled"] is False

@@ -461,10 +461,29 @@ channel as a Discord attachment — screenshots, generated documents, anything.
 Optional local config editor (`webui.enabled: true` in config.yaml, default off):
 
 - Served by the bot process itself (aiohttp, no new dependency) on `webui.host:port` (default `http://127.0.0.1:8321`).
-- **Form** tab edits scalar keys (LLM, tools toggles, memory/sessions/stats, limits) with
+- **React Admin** (`/admin/`) contains Overview, Skills, Knowledge, Identity & Memory,
+  Config, and Raw YAML. `/` opens React Admin when the build is present and serves the
+  original UI without a build. Existing tab links keep their hash. `/dash` is unchanged.
+  Build with `npm --prefix admin ci && npm --prefix admin run build` (Node 22.12+
+  recommended). aiohttp serves `admin/dist/`; Node is not needed at runtime. On a running
+  installation, stage the build separately and publish it with the matching backend restart.
+- **Overview** shows live runtime and usage totals, loaded skills, and knowledge counts.
+  Refresh reads the running bot without reloading it.
+- **Config** tab edits scalar keys (LLM, tools toggles, memory/sessions/stats, limits) with
   comments and ordering in config.yaml preserved.
 - **Raw** tab edits the whole YAML file; both paths validate the YAML (and load it into
   the config dataclasses) before writing anything.
+- **Skills** lists and searches installed skills, creates or edits `SKILL.md`, and
+  enables or disables skills without deleting their files or attachments. Changes
+  refresh the running bot’s skill catalog for its next prompt. This tab requires
+  `webui.token`; use the WebUI token prompt to authenticate.
+- **Identity & Memory** edits the configured `SYSTEM.md`, `SOUL.md` and memory file
+  in place. Saved changes apply on the next bot turn (memory must be enabled).
+  If the file changed since opening it, the editor preserves the draft and rejects the save.
+- **Knowledge** lets you create, upload, search, edit and delete documents. Type a
+  category to create it, or pick a suggested one. Each document has one category;
+  use tags for additional labels. Filter by category to browse. Imported documents
+  keep their source files; deleting one also removes its file from the import directory.
 - **Reload bot** button applies config/skills/MCP changes without a restart
   (some keys — e.g. `webui.*`, `discord.token_env` — still need a restart).
 - Set `webui.token` to require an `X-Auth` token on every API call (the page prompts
