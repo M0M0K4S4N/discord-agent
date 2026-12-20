@@ -12,7 +12,7 @@ from bot.llm import LLMResult, ToolCall
 from bot.mcp_bridge import MCPManager
 from bot.secrets import SecretStore, expand_secrets
 from bot.skills import SkillRegistry
-from bot.tools import ToolContext, ToolRegistry, ToolSession, set_tool_session
+from bot.tools import ToolContext, ToolRegistry, ToolSession, reset_tool_session, set_tool_session
 
 
 class RecordingLLM:
@@ -116,8 +116,10 @@ def test_value_reaches_tool_but_not_model_context(tmp_path):
     import os
     cfg, registry, skills = make_setup(tmp_path)
     store = SecretStore()
-    store.put("pw", "s3cret-value")
     registry.ctx.secrets = store
+    scope = store.new_scope()
+    scope.put("pw", "s3cret-value")
+    store.new_scope = lambda: scope
 
     llm = RecordingLLM([
         LLMResult(content="", tool_calls=[_write_file_call()]),
@@ -125,14 +127,15 @@ def test_value_reaches_tool_but_not_model_context(tmp_path):
     ])
     agent = Agent(cfg.agent, llm, skills, registry)
     trail = []
-    agent.progress = trail.append
+    async def progress(event):
+        trail.append(event)
 
-    reply = asyncio.run(agent.run("s1", "save my token", is_admin=False))
+    reply = asyncio.run(agent.run("s1", "save my token", progress=progress))
 
     assert reply == "stored it, thanks"
     written = (cfg.workspace / "out.txt").read_text(encoding="utf-8")
     assert written == "token=s3cret-value"
-    assert len(store) == 0  # consumed by the single dispatch
+    assert len(scope) == 0  # consumed by the single dispatch
     # the model never saw the value in any message it received
     dumped = "".join(str(m) for turn in llm.turns for m in turn)
     assert "s3cret-value" not in dumped
@@ -236,9 +239,8 @@ class FakeMsg:
         return self
 
 
-def make_bot(store, timeout=1.0):
+def make_bot(timeout=1.0):
     bot = object.__new__(AgentBot)
-    bot.secret_store = store
     bot.cfg = SimpleNamespace(tools=SimpleNamespace(ask_secret_timeout=timeout))
     ch = FakeMsgable()
     bot.get_channel = lambda cid: ch if str(cid) == "555" else None
@@ -246,13 +248,20 @@ def make_bot(store, timeout=1.0):
     return bot, ch
 
 
+async def ask_in_scope(bot, store, channel="555", prompt="the password?"):
+    token = set_tool_session(ToolSession(channel, "42", store))
+    try:
+        return await bot.ask_user_secret(channel, "pw", prompt, "42")
+    finally:
+        reset_tool_session(token)
+
+
 def test_ask_user_secret_success_flow():
     store = SecretStore()
-    bot, ch = make_bot(store, timeout=5.0)
+    bot, ch = make_bot(timeout=5.0)
 
     async def scenario():
-        task = asyncio.create_task(
-            bot.ask_user_secret("555", "pw", "the password?", "42"))
+        task = asyncio.create_task(ask_in_scope(bot, store))
         await asyncio.sleep(0.05)  # let the prompt message go out
         msg = ch.sent[0]
         assert "the password?" in msg.content and msg.view is not None
@@ -267,9 +276,9 @@ def test_ask_user_secret_success_flow():
 
 def test_ask_user_secret_timeout():
     store = SecretStore()
-    bot, ch = make_bot(store, timeout=0.15)
+    bot, ch = make_bot(timeout=0.15)
 
-    ok, detail = asyncio.run(bot.ask_user_secret("555", "pw", "the password?", "42"))
+    ok, detail = asyncio.run(ask_in_scope(bot, store))
 
     assert ok is False and "no value provided" in detail
     msg = ch.sent[0]
@@ -277,11 +286,11 @@ def test_ask_user_secret_timeout():
 
 
 def test_ask_user_secret_guards():
-    ok, detail = asyncio.run(make_bot(SecretStore())[0].ask_user_secret("999", "pw", "p", "42"))
+    bot, _ = make_bot()
+    ok, detail = asyncio.run(ask_in_scope(bot, SecretStore(), channel="999"))
     assert ok is False and "channel not found" in detail
 
-    bot, _ = make_bot(None)
-    ok, detail = asyncio.run(bot.ask_user_secret("555", "pw", "p", "42"))
+    ok, detail = asyncio.run(ask_in_scope(bot, None))
     assert ok is False and "secret store unavailable" in detail
 
 

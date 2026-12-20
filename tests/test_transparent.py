@@ -28,11 +28,6 @@ class Recorder:
         self.events.append((ev["kind"], ev["line"]))
 
 
-class FailingRecorder:
-    async def __call__(self, ev):
-        raise RuntimeError("discord is down")
-
-
 class FakeMsg:
     def __init__(self, content):
         self.content = content
@@ -105,9 +100,7 @@ def test_agent_emits_progress_events(tmp_path):
     ])
     agent = Agent(cfg.agent, llm, skills, registry)
     rec = Recorder()
-    agent.progress = rec
-
-    reply = asyncio.run(agent.run("s1", "load notes", is_admin=False))
+    reply = asyncio.run(agent.run("s1", "load notes", progress=rec))
 
     assert reply == "done"
     kinds = [k for k, _ in rec.events]
@@ -126,12 +119,16 @@ def test_progress_failure_disables_callback_but_turn_survives(tmp_path):
         LLMResult(content="still done"),
     ])
     agent = Agent(cfg.agent, llm, skills, registry)
-    agent.progress = FailingRecorder()
+    attempts = []
 
-    reply = asyncio.run(agent.run("s1", "load notes", is_admin=False))
+    async def fail(event):
+        attempts.append(event)
+        raise RuntimeError("progress unavailable")
+
+    reply = asyncio.run(agent.run("s1", "load notes", progress=fail))
 
     assert reply == "still done"
-    assert agent.progress is None  # disabled after the first failure
+    assert len(attempts) == 1
 
 
 def test_brief_helpers():

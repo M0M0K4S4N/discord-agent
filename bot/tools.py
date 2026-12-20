@@ -44,7 +44,7 @@ class ToolContext:
     dashboard: "Dashboard | None" = None  # None = agent dashboard disabled
     # wired by main.py -> gateway.send_file_to_channel: (channel_id, path, caption) -> (ok, detail)
     send_files: Callable[[str, Path, str], Awaitable[tuple[bool, str]]] | None = None
-    secrets: "SecretStore | None" = None  # transient user secrets (never in LLM context)
+    secrets: "SecretStore | None" = None  # template for isolated per-turn secret stores
     # wired by main.py -> gateway.ask_user_secret:
     # (channel_id, name, prompt, asker_id) -> (ok, detail); the value goes straight
     # into the SecretStore, never through here
@@ -65,6 +65,7 @@ class ToolSession:
     """Per-run channel context so tools can act on the current conversation."""
     session_key: str
     user_id: str | None = None
+    secrets: SecretStore | None = None
 
 
 _TOOL_SESSION: ContextVar[ToolSession | None] = ContextVar("tool_session", default=None)

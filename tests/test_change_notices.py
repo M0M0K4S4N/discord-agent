@@ -38,9 +38,8 @@ def test_agent_memory_notice_and_redacted_progress(tmp_path, caplog):
     ])
     agent = Agent(cfg.agent, cast(LLMClient, llm), registry.ctx.skills, registry)
     progress = AsyncMock()
-    agent.progress = progress
     with caplog.at_level("INFO"):
-        assert asyncio.run(agent.run("111", "Save a note")) == "Done"
+        assert asyncio.run(agent.run("111", "Save a note", progress=progress)) == "Done"
     assert (ws / "MEMORY.md").read_text() == private
     send.assert_awaited_once_with("111", MEMORY)
     assert private not in caplog.text

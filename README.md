@@ -531,6 +531,16 @@ Optional local config editor (`webui.enabled: true` in config.yaml, default off)
 - Set `webui.token` to require an `X-Auth` token on every API call (the page prompts
   for it in the browser). Keep `host` on `127.0.0.1` unless you set a token.
 
+## Concurrent conversations
+
+DMs, threads, and channels have separate conversation histories. Each runs one
+turn at a time; other conversations can proceed in parallel. The bot runs up to
+`agent.max_concurrent_turns` turns across all conversations (default: 8); excess
+turns wait. Restart to apply a limit change. This is a configured limit, not a
+throughput benchmark. Tool progress and secret prompts are scoped to each turn.
+Workspace files, persistent memory, and stateful tools such as the browser remain
+shared, and MCP calls to the same server are serialized.
+
 ## Slash commands
 
 Which commands need an admin is configurable via `discord.admin_commands` (default

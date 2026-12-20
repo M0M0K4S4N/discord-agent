@@ -25,9 +25,20 @@ class SecretStore:
         self._ttl = ttl
         self._clock = clock
         self._vals: dict[str, tuple[float, str]] = {}
+        self._closed = False
 
-    def put(self, name: str, value: str) -> None:
+    def new_scope(self) -> "SecretStore":
+        return SecretStore(ttl=self._ttl, clock=self._clock)
+
+    def close(self) -> None:
+        self._closed = True
+        self._vals.clear()
+
+    def put(self, name: str, value: str) -> bool:
+        if self._closed:
+            return False
         self._vals[name] = (self._clock() + self._ttl, value)
+        return True
 
     def peek(self, name: str) -> str | None:
         """Read without consuming; None when unknown/expired."""

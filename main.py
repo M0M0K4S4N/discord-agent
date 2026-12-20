@@ -113,9 +113,7 @@ def main() -> None:
         reminders.agent = bot.run_scheduled  # action='agent' schedules run one agent turn
     registry.ctx.send_files = bot.send_file_to_channel  # send_file tool -> Discord attachments
     if cfg.tools.ask_secret:
-        secret_store = SecretStore(ttl=float(cfg.tools.secret_ttl))
-        registry.ctx.secrets = secret_store
-        bot.secret_store = secret_store
+        registry.ctx.secrets = SecretStore(ttl=float(cfg.tools.secret_ttl))
         registry.ctx.ask_secret = bot.ask_user_secret  # ask_secret tool -> popup prompt
     if cfg.tools.ask_user:
         registry.ctx.ask_user = bot.ask_user_question  # ask_user tool -> buttons/modal

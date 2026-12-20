@@ -48,6 +48,7 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("llm", "max_tokens", "int?", "Max tokens (empty = null)"),
     ("agent", "max_history", "int", "Max history messages"),
     ("agent", "max_tool_iterations", "int", "Max tool iterations"),
+    ("agent", "max_concurrent_turns", "int", "Max concurrent turns (restart required)"),
     ("agent", "tool_timeout_s", "float", "Tool timeout (s)"),
     ("agent", "max_tool_output_chars", "int", "Max tool output chars"),
     ("tools", "web_fetch", "bool", "Tool: web_fetch"),

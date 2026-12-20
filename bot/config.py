@@ -71,8 +71,13 @@ class AgentCfg:
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     max_history: int = 40
     max_tool_iterations: int = 8
+    max_concurrent_turns: int = 8  # restart to apply
     tool_timeout_s: float = 90
     max_tool_output_chars: int = 8000
+
+    def __post_init__(self) -> None:
+        if type(self.max_concurrent_turns) is not int or self.max_concurrent_turns < 1:
+            raise ValueError("agent.max_concurrent_turns must be a positive integer")
 
 
 @dataclass

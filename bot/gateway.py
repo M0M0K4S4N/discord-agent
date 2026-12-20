@@ -19,7 +19,7 @@ from .config import Config, load_config
 from .mcp_bridge import MCPManager
 from .secrets import SecretStore
 from .skills import SkillRegistry
-from .tools import ToolRegistry
+from .tools import ToolRegistry, current_tool_session
 from .webui import WebUI
 
 log = logging.getLogger("gateway")
@@ -209,8 +209,13 @@ class SecretModal(discord.ui.Modal):
         self.add_item(self.value_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        self.ask_view.store.put(self.ask_view.name, self.value_input.value)
-        self.ask_view.got.set()
+        view = self.ask_view
+        if (view.is_finished() or view.got.is_set()
+                or (view.asker_id is not None and interaction.user.id != view.asker_id)
+                or not view.store.put(view.name, self.value_input.value)):
+            await interaction.response.send_message("prompt นี้ใช้ไม่ได้แล้ว", ephemeral=True)
+            return
+        view.got.set()
         await interaction.response.send_message(
             "✅ รับค่าแล้ว — ซ่อนจากบทสนทนา (ใช้ได้ครั้งเดียว อีกสักครู่บอทจะใช้ต่อ)",
             ephemeral=True)
@@ -412,7 +417,6 @@ class AgentBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.webui: WebUI | None = None
         self.dashboard: Any | None = None  # set by main.py when dashboard.enabled
-        self.secret_store: SecretStore | None = None  # set by main.py when tools.ask_secret
         self.catchup = CatchupRunner(self)
         self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
@@ -508,7 +512,8 @@ class AgentBot(discord.Client):
         Resolves to (ok, detail) for the tool; the value itself never passes
         through this method — the modal writes it straight into the store.
         """
-        store = self.secret_store
+        session = current_tool_session()
+        store = session.secrets if session is not None else None
         if store is None:
             return False, "secret store unavailable (restart after enabling ask_secret)"
         try:
@@ -529,12 +534,15 @@ class AgentBot(discord.Client):
         try:
             await asyncio.wait_for(view.got.wait(), timeout=timeout)
         except asyncio.TimeoutError:
+            view.stop()
             try:
                 await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับค่า",
                                         view=None)
             except discord.HTTPException:
                 pass
             return False, f"no value provided within {int(timeout)}s"
+        finally:
+            view.stop()
         try:
             await view.message.edit(content=note + "\n✅ ได้รับค่าแล้ว (ซ่อนอยู่)", view=None)
         except discord.HTTPException:
@@ -685,8 +693,9 @@ class AgentBot(discord.Client):
         async def reset_cmd(interaction: discord.Interaction):
             if not await self._gate("reset", interaction):
                 return
-            self.agent.reset(str(interaction.channel_id))
-            await interaction.response.send_message("session cleared ✅", ephemeral=True)
+            await interaction.response.defer(ephemeral=True)
+            await self.agent.reset(str(interaction.channel_id))
+            await interaction.followup.send("session cleared ✅", ephemeral=True)
 
         @self.tree.command(name="stats",
                            description=self._describe("Usage stats since startup", "stats"))
@@ -772,7 +781,7 @@ class AgentBot(discord.Client):
     async def _reload(self) -> str:
         cfg = load_config(self.cfg_path)
         self.cfg = cfg  # swap in the new config everywhere it is read live
-        self.agent.cfg = cfg.agent  # agent limits (max_tool_iterations etc.) apply without restart
+        self.agent.cfg = cfg.agent  # turn capacity remains fixed until restart
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
         self._admin_commands = {str(c).lower() for c in cfg.discord.admin_commands}
         self._user_allow = {int(u) for u in cfg.discord.allow_users}
@@ -825,15 +834,13 @@ class AgentBot(discord.Client):
         editor = None
         if self.cfg.discord.transparent and getattr(ch, "send", None) is not None:
             editor = TransparentProgress(ch)
-            self.agent.progress = editor.event
         try:
             reply = await self.agent.run(
-                str(channel_id), f"[scheduled task] {prompt}", is_admin=True, user_id=None)
+                str(channel_id), f"[scheduled task] {prompt}", is_admin=True,
+                progress=editor.event if editor is not None else None)
         except Exception as e:
             log.exception("scheduled task failed")
             reply = f"⚠️ scheduled task error: `{e}`"
-        finally:
-            self.agent.progress = None
         send = getattr(ch, "send", None)  # text/thread/DM channels only
         if send is None:
             log.warning("scheduled task: channel %s cannot receive messages", channel_id)
@@ -883,20 +890,18 @@ class AgentBot(discord.Client):
             editor = None
             if self.cfg.discord.transparent:
                 editor = TransparentProgress(target)
-                self.agent.progress = editor.event
             try:
                 payload = await build_message_payload(
                     text, message.attachments,
                     self.cfg.discord.max_image_mb, self.cfg.discord.max_images,
                     save_dir=(ws / "uploads") if (ws := getattr(self.cfg, "workspace", None)) else None)
                 reply = await self.agent.run(str(target.id), payload, is_admin=is_admin,
-                                             user_id=str(message.author.id))
+                                             user_id=str(message.author.id),
+                                             progress=editor.event if editor is not None else None)
             except Exception as e:
                 log.exception("agent run failed")
                 reply = f"⚠️ agent error: `{e}`"
                 failed = True
-            finally:
-                self.agent.progress = None
         if editor is not None:
             await editor.finish(reply.strip() or "(empty reply)")
         else:

@@ -54,12 +54,12 @@ def make_message(events):
 
 
 def make_agent(reply="here you go", error=None):
-    async def run(_key, _payload, is_admin=False, user_id=None):
+    async def run(_key, _payload, is_admin=False, user_id=None, *, progress=None):
         if error is not None:
             raise error
         return reply
 
-    return SimpleNamespace(progress=None, run=run)
+    return SimpleNamespace(run=run)
 
 
 def make_gateway(cfg, agent, events):

@@ -32,6 +32,7 @@ agent:
   system_prompt: "You are a helpful AI assistant living in a Discord server. Be concise, friendly and direct."
   max_history: 40
   max_tool_iterations: 8
+  max_concurrent_turns: 8  # global limit across conversations; restart to apply
   tool_timeout_s: 90
   max_tool_output_chars: 8000
 

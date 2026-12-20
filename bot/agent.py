@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import mimetypes
 import re
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from .config import AgentCfg, CompressionCfg
 from .history import History, flatten_content
 from .identity import IdentityStore
 from .llm import LLMClient, LLMResult
-from .secrets import expand_secrets
+from .secrets import SecretStore, expand_secrets
 from .skills import SkillRegistry
 from .stats import Stats
 from .tooltext import has_markup, recover, strip_markup
@@ -116,9 +120,9 @@ class Agent:
         self.sessions: dict[str, list[dict]] = {}
         self._restored: set[str] = set()
         self._last_usage: dict[str, int] = {}  # real prompt tokens from the last LLM call
-        # transparent response: optional async callback(event dict) the gateway injects
-        # per turn; receives {"kind": "call"|"result", "line": "<display line>"}
-        self.progress: Callable[[dict], Awaitable[None]] | None = None
+        # Only active/queued operations retain locks, not idle sessions.
+        self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._turn_slots = asyncio.Semaphore(cfg.max_concurrent_turns)
 
     @staticmethod
     def _safe_key(key: str) -> str:
@@ -242,17 +246,15 @@ class Agent:
             content = f"{content or ''}\n[tool calls: {names}]"
         self.history.append(key, m.get("role", ""), content)
 
-    # ---- transparent response -------------------------------------------------
+    # ---- session concurrency -------------------------------------------------
 
-    async def _progress(self, kind: str, line: str) -> None:
-        """Forward one tool-progress line to the gateway's live trail (if wired)."""
-        if self.progress is None:
-            return
-        try:
-            await self.progress({"kind": kind, "line": line})
-        except Exception as e:
-            log.warning("progress callback failed (%s) — disabling for this turn", e)
-            self.progress = None  # never kill a turn over cosmetics
+    @asynccontextmanager
+    async def _session_guard(self, key: str) -> AsyncIterator[None]:
+        lock = self._session_locks.get(key)
+        if lock is None:
+            lock = self._session_locks[key] = asyncio.Lock()
+        async with lock:
+            yield
 
     # ---- context compaction --------------------------------------------------
 
@@ -376,7 +378,11 @@ class Agent:
         return True
 
     async def compact_now(self, key: str) -> str:
-        """Manual compaction for /compact."""
+        """Manual compaction for /compact, serialized with chat turns."""
+        async with self._session_guard(key), self._turn_slots:
+            return await self._compact_now(key)
+
+    async def _compact_now(self, key: str) -> str:
         if self.compression is None:
             return "compression disabled — set `compression.enabled: true` in config.yaml"
         msgs = self._session(key)
@@ -387,8 +393,13 @@ class Agent:
             return f"compacted: {before} -> {len(msgs)} messages"
         return f"compaction failed — session unchanged ({before} messages)"
 
-    def reset(self, key: str) -> None:
+    async def reset(self, key: str) -> None:
+        async with self._session_guard(key):
+            self._reset(key)
+
+    def _reset(self, key: str) -> None:
         self.sessions.pop(key, None)
+        self._last_usage.pop(key, None)
         self._restored.discard(key)
         f = self._session_file(key)
         if f is not None and f.exists():
@@ -434,7 +445,33 @@ class Agent:
         return prompt
 
     async def run(self, session_key: str, user_text: str | list, is_admin: bool = False,
-                  user_id: str | None = None) -> str:
+                  user_id: str | None = None, *,
+                  progress: Callable[[dict], Awaitable[None]] | None = None) -> str:
+        # Acquire session lock first: queued turns in one channel must not
+        # consume slots that other channels could use.
+        async with self._session_guard(session_key), self._turn_slots:
+            template = self.registry.ctx.secrets
+            secrets = template.new_scope() if template is not None else None
+            token = set_tool_session(ToolSession(session_key, user_id, secrets))
+            try:
+                return await self._run(session_key, user_text, is_admin, progress, secrets)
+            finally:
+                if secrets is not None:
+                    secrets.close()
+                reset_tool_session(token)
+
+    async def _run(self, session_key: str, user_text: str | list, is_admin: bool,
+                   progress: Callable[[dict], Awaitable[None]] | None,
+                   secrets: SecretStore | None) -> str:
+        async def emit(kind: str, line: str) -> None:
+            nonlocal progress
+            if progress is not None:
+                try:
+                    await progress({"kind": kind, "line": line})
+                except Exception as e:
+                    log.warning("progress callback failed (%s) — disabling for this turn", e)
+                    progress = None
+
         msgs = self._session(session_key)
         cs = self.stats.for_channel(session_key) if self.stats is not None else None
         if cs is not None:
@@ -457,89 +494,85 @@ class Agent:
             await self._maybe_compact(session_key, msgs)
         tools = self.registry.openai_schema()
         nudged = False
-        token = set_tool_session(ToolSession(session_key, user_id))
-        try:
-            for _ in range(self.cfg.max_tool_iterations):
-                result = await self.llm.chat(self._hydrate(msgs), tools)
-                if result.prompt_tokens is not None:
-                    self._last_usage[session_key] = result.prompt_tokens
-                if cs is not None:
-                    cs.llm_calls += 1
-                    cs.usage(result.prompt_tokens, result.completion_tokens)
-                if not result.tool_calls and tools:
-                    # Some endpoints serialise the call into the content as text
-                    # (<｜｜DSML｜｜ invoke …>). Execute it instead of showing markup.
-                    found = recover(result.content, known={t.name for t in self.registry.tools})
-                    if found.calls:
-                        log.warning("llm: recovered %d text tool call(s): %s",
-                                    len(found.calls), ", ".join(c.name for c in found.calls))
-                        result.tool_calls = found.calls
-                        result.content = found.text
-                    elif has_markup(result.content) and not nudged:
-                        # Markup naming a tool we do not have: one nudge, then give up
-                        # rather than looping on the same mistake.
-                        nudged = True
-                        log.warning("llm: text tool call markup with no usable tool — retrying once")
-                        msgs.append({"role": "system", "content": MARKUP_NUDGE})
-                        continue
-                if not result.tool_calls:
-                    reply = strip_markup(result.content).strip()
-                    msgs.append({"role": "assistant", "content": reply})
-                    self._log_msg(session_key, msgs[-1])
-                    self._trim(msgs)
-                    self._save(session_key)
-                    if cs is not None:
-                        cs.replies += 1
-                        self.stats.save(session_key)
-                    return reply or "(empty reply)"
-                am = self._assistant_tool_msg(result)
-                msgs.append(am)
-                self._log_msg(session_key, am)
-                for tc in result.tool_calls:
-                    args_brief = ("[redacted]" if tc.name == "memory_write"
-                                  else _args_brief(tc.arguments))
-                    log.info("tool call: %s(%s)", tc.name, args_brief)
-                    call_line = f"🔧 {tc.name}({args_brief}) …"
-                    await self._progress("call", call_line)
-                    args, missing = expand_secrets(tc.arguments, self.registry.ctx.secrets)
-                    if missing:
-                        out = ("ERROR: secret(s) not found or expired (ask again "
-                               "with ask_secret): " + ", ".join(missing))
-                    else:
-                        out = await self.registry.dispatch(tc.name, args, is_admin)
-                    if cs is not None:
-                        cs.tool(tc.name)
-                    mark = "⚠️" if out.startswith("ERROR") else "✅"
-                    result_brief = ("[redacted]" if tc.name == "memory_read"
-                                    else _result_brief(out))
-                    await self._progress(
-                        "result", f"🔧 {tc.name}({args_brief}) {mark} {result_brief}")
-                    tool_msg = {"role": "tool", "tool_call_id": tc.id,
-                                "content": out[: self.cfg.max_tool_output_chars]}
-                    msgs.append(tool_msg)
-                    self._log_msg(session_key, tool_msg)
-                    paths = _image_paths(out)
-                    if paths:
-                        im = {"role": "user",
-                              "content": f"[images returned by {tc.name} — attached so you can see them]",
-                              "image_paths": paths}
-                        msgs.append(im)
-                        self._log_msg(session_key, im)
-            # Tool budget exhausted: one final call with tools disabled so the
-            # user still gets a real answer built from what was gathered.
-            result = await self.llm.chat(self._hydrate(msgs), None)
-            reply = (strip_markup(result.content or "").strip()
-                     or "(stopped: too many tool iterations)")
-            msgs.append({"role": "assistant", "content": reply})
-            self._log_msg(session_key, msgs[-1])
-            self._trim(msgs)
-            self._save(session_key)
+        for _ in range(self.cfg.max_tool_iterations):
+            result = await self.llm.chat(self._hydrate(msgs), tools)
+            if result.prompt_tokens is not None:
+                self._last_usage[session_key] = result.prompt_tokens
             if cs is not None:
-                cs.replies += 1
-                self.stats.save(session_key)
-            return reply
-        finally:
-            reset_tool_session(token)
+                cs.llm_calls += 1
+                cs.usage(result.prompt_tokens, result.completion_tokens)
+            if not result.tool_calls and tools:
+                # Some endpoints serialise the call into the content as text
+                # (<｜｜DSML｜｜ invoke …>). Execute it instead of showing markup.
+                found = recover(result.content, known={t.name for t in self.registry.tools})
+                if found.calls:
+                    log.warning("llm: recovered %d text tool call(s): %s",
+                                len(found.calls), ", ".join(c.name for c in found.calls))
+                    result.tool_calls = found.calls
+                    result.content = found.text
+                elif has_markup(result.content) and not nudged:
+                    # Markup naming a tool we do not have: one nudge, then give up
+                    # rather than looping on the same mistake.
+                    nudged = True
+                    log.warning("llm: text tool call markup with no usable tool — retrying once")
+                    msgs.append({"role": "system", "content": MARKUP_NUDGE})
+                    continue
+            if not result.tool_calls:
+                reply = strip_markup(result.content).strip()
+                msgs.append({"role": "assistant", "content": reply})
+                self._log_msg(session_key, msgs[-1])
+                self._trim(msgs)
+                self._save(session_key)
+                if cs is not None:
+                    cs.replies += 1
+                    self.stats.save(session_key)
+                return reply or "(empty reply)"
+            am = self._assistant_tool_msg(result)
+            msgs.append(am)
+            self._log_msg(session_key, am)
+            for tc in result.tool_calls:
+                args_brief = ("[redacted]" if tc.name == "memory_write"
+                              else _args_brief(tc.arguments))
+                log.info("tool call: %s(%s)", tc.name, args_brief)
+                call_line = f"🔧 {tc.name}({args_brief}) …"
+                await emit("call", call_line)
+                args, missing = expand_secrets(tc.arguments, secrets)
+                if missing:
+                    out = ("ERROR: secret(s) not found or expired (ask again "
+                           "with ask_secret): " + ", ".join(missing))
+                else:
+                    out = await self.registry.dispatch(tc.name, args, is_admin)
+                if cs is not None:
+                    cs.tool(tc.name)
+                mark = "⚠️" if out.startswith("ERROR") else "✅"
+                result_brief = ("[redacted]" if tc.name == "memory_read"
+                                else _result_brief(out))
+                await emit(
+                    "result", f"🔧 {tc.name}({args_brief}) {mark} {result_brief}")
+                tool_msg = {"role": "tool", "tool_call_id": tc.id,
+                            "content": out[: self.cfg.max_tool_output_chars]}
+                msgs.append(tool_msg)
+                self._log_msg(session_key, tool_msg)
+                paths = _image_paths(out)
+                if paths:
+                    im = {"role": "user",
+                          "content": f"[images returned by {tc.name} — attached so you can see them]",
+                          "image_paths": paths}
+                    msgs.append(im)
+                    self._log_msg(session_key, im)
+        # Tool budget exhausted: one final call with tools disabled so the
+        # user still gets a real answer built from what was gathered.
+        result = await self.llm.chat(self._hydrate(msgs), None)
+        reply = (strip_markup(result.content or "").strip()
+                 or "(stopped: too many tool iterations)")
+        msgs.append({"role": "assistant", "content": reply})
+        self._log_msg(session_key, msgs[-1])
+        self._trim(msgs)
+        self._save(session_key)
+        if cs is not None:
+            cs.replies += 1
+            self.stats.save(session_key)
+        return reply
 
     def _assistant_tool_msg(self, result: LLMResult) -> dict:
         return {

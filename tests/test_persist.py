@@ -34,7 +34,7 @@ def test_reset_deletes_file(tmp_path):
     agent = Agent(cfg.agent, FakeLLM([LLMResult(content="r")]), skills, registry, state_dir=state)
     asyncio.run(agent.run("chan-2", "hi"))
     assert (state / "chan-2.json").exists()
-    agent.reset("chan-2")
+    asyncio.run(agent.reset("chan-2"))
     assert not (state / "chan-2.json").exists()
     # next run starts fresh
     llm2 = FakeLLM([LLMResult(content="r2")])
