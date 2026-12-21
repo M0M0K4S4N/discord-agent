@@ -11,6 +11,7 @@ import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 from weakref import WeakValueDictionary
@@ -103,6 +104,31 @@ def _result_brief(out: str) -> str:
     return _clip(strip_markup(out).split("\n", 1)[0], 60)
 
 
+ANSWER_RETRY_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class AnswerCheckpoint:
+    session_key: str
+    user_id: str
+    completed: int
+    expires_at: float
+
+
+class AnswerUnavailable(RuntimeError):
+    def __init__(self, checkpoint: AnswerCheckpoint):
+        super().__init__("model failed after collecting tool results")
+        self.checkpoint = checkpoint
+
+
+class IncompleteToolBatch(RuntimeError):
+    def __init__(self, tool_name: str, completed: int, pending: int):
+        super().__init__("tool batch interrupted")
+        self.tool_name = tool_name
+        self.completed = completed
+        self.pending = pending
+
+
 class Agent:
     def __init__(self, cfg: AgentCfg, llm: LLMClient, skills: SkillRegistry, registry: ToolRegistry,
                  identity: IdentityStore | None = None, state_dir: Path | None = None,
@@ -123,6 +149,8 @@ class Agent:
         # Only active/queued operations retain locks, not idle sessions.
         self._session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._turn_slots = asyncio.Semaphore(cfg.max_concurrent_turns)
+        # Discord views own the checkpoints. No extra transcript or secret scope.
+        self._answer_checkpoints: WeakValueDictionary[str, AnswerCheckpoint] = WeakValueDictionary()
 
     @staticmethod
     def _safe_key(key: str) -> str:
@@ -437,6 +465,7 @@ class Agent:
             return f"nothing to compact ({len(msgs)} messages)"
         before = len(msgs)
         if await self._compact(key, msgs):
+            self._answer_checkpoints.pop(key, None)
             return f"compacted: {before} -> {len(msgs)} messages"
         return f"compaction failed — session unchanged ({before} messages)"
 
@@ -445,6 +474,7 @@ class Agent:
             self._reset(key)
 
     def _reset(self, key: str) -> None:
+        self._answer_checkpoints.pop(key, None)
         self.sessions.pop(key, None)
         self._last_usage.pop(key, None)
         self._restored.discard(key)
@@ -497,19 +527,65 @@ class Agent:
         # Acquire session lock first: queued turns in one channel must not
         # consume slots that other channels could use.
         async with self._session_guard(session_key), self._turn_slots:
+            self._answer_checkpoints.pop(session_key, None)
             template = self.registry.ctx.secrets
             secrets = template.new_scope() if template is not None else None
             token = set_tool_session(ToolSession(session_key, user_id, secrets))
             try:
-                return await self._run(session_key, user_text, is_admin, progress, secrets)
+                return await self._run(session_key, user_text, is_admin, progress, secrets, user_id)
             finally:
                 if secrets is not None:
                     secrets.close()
                 reset_tool_session(token)
 
+    async def retry_answer(self, checkpoint: AnswerCheckpoint, *,
+                           session_key: str, user_id: str) -> str | None:
+        """Answer from the current checkpoint, without dispatching any tools."""
+        if checkpoint.session_key != session_key or checkpoint.user_id != user_id:
+            return None
+        async with self._session_guard(session_key):
+            if self._answer_checkpoints.get(session_key) is not checkpoint:
+                return None
+            async with self._turn_slots:
+                if time.monotonic() >= checkpoint.expires_at:
+                    return None
+                msgs = self._session(session_key)
+                # Keep tool batches intact and leave the original history unchanged.
+                instruction = (
+                    "Answer the last real user request using only the tool results already "
+                    "in this conversation. No tools are available. Do not claim that "
+                    "unfinished actions were completed. Explain anything still missing.")
+                prompt = [{"role": "system", "content": msgs[0]["content"] + "\n\n" + instruction}]
+                prompt.extend(m for m in msgs[1:] if m != {"role": "system", "content": MARKUP_NUDGE})
+                result = await self.llm.chat(self._hydrate(prompt), None)
+                reply = strip_markup(result.content).strip()
+                if result.tool_calls or not reply:
+                    raise RuntimeError("model did not return an answer without tools")
+                self._answer_checkpoints.pop(session_key, None)
+                self._record_usage(session_key, result)
+                return self._finish_reply(session_key, msgs, reply)
+
+    def _record_usage(self, key: str, result: LLMResult) -> None:
+        if result.prompt_tokens is not None:
+            self._last_usage[key] = result.prompt_tokens
+        if self.stats is not None:
+            cs = self.stats.for_channel(key)
+            cs.llm_calls += 1
+            cs.usage(result.prompt_tokens, result.completion_tokens)
+
+    def _finish_reply(self, key: str, msgs: list[dict], reply: str) -> str:
+        msgs.append({"role": "assistant", "content": reply})
+        self._log_msg(key, msgs[-1])
+        self._trim(msgs)
+        self._save(key)
+        if self.stats is not None:
+            self.stats.for_channel(key).replies += 1
+            self.stats.save(key)
+        return reply or "(empty reply)"
+
     async def _run(self, session_key: str, user_text: str | list, is_admin: bool,
                    progress: Callable[[dict], Awaitable[None]] | None,
-                   secrets: SecretStore | None) -> str:
+                   secrets: SecretStore | None, user_id: str | None) -> str:
         async def emit(kind: str, line: str) -> None:
             nonlocal progress
             if progress is not None:
@@ -543,13 +619,23 @@ class Agent:
             await self._maybe_compact(session_key, msgs)
         tools = self.registry.openai_schema()
         nudged = False
+        completed = 0
+
+        async def chat(schema: list[dict] | None) -> LLMResult:
+            try:
+                result = await self.llm.chat(self._hydrate(msgs), schema)
+            except Exception as exc:
+                if not completed or user_id is None:
+                    raise
+                checkpoint = AnswerCheckpoint(
+                    session_key, user_id, completed, time.monotonic() + ANSWER_RETRY_SECONDS)
+                self._answer_checkpoints[session_key] = checkpoint
+                raise AnswerUnavailable(checkpoint) from exc
+            self._record_usage(session_key, result)
+            return result
+
         for _ in range(self.cfg.max_tool_iterations):
-            result = await self.llm.chat(self._hydrate(msgs), tools)
-            if result.prompt_tokens is not None:
-                self._last_usage[session_key] = result.prompt_tokens
-            if cs is not None:
-                cs.llm_calls += 1
-                cs.usage(result.prompt_tokens, result.completion_tokens)
+            result = await chat(tools)
             if not result.tool_calls and tools:
                 # Some endpoints serialise the call into the content as text
                 # (<｜｜DSML｜｜ invoke …>). Execute it instead of showing markup.
@@ -568,19 +654,12 @@ class Agent:
                     continue
             if not result.tool_calls:
                 reply = strip_markup(result.content).strip()
-                msgs.append({"role": "assistant", "content": reply})
-                self._log_msg(session_key, msgs[-1])
-                self._trim(msgs)
-                self._save(session_key)
-                if cs is not None:
-                    cs.replies += 1
-                    self.stats.save(session_key)
-                return reply or "(empty reply)"
+                return self._finish_reply(session_key, msgs, reply)
             am = self._assistant_tool_msg(result)
             msgs.append(am)
             self._log_msg(session_key, am)
             image_messages: list[dict] = []
-            for tc in result.tool_calls:
+            for batch_done, tc in enumerate(result.tool_calls):
                 args_brief = ("[redacted]" if tc.name == "memory_write"
                               else _args_brief(tc.arguments))
                 log.info("tool call: %s(%s)", tc.name, args_brief)
@@ -591,7 +670,22 @@ class Agent:
                     out = ("ERROR: secret(s) not found or expired (ask again "
                            "with ask_secret): " + ", ".join(missing))
                 else:
-                    out = await self.registry.dispatch(tc.name, args, is_admin)
+                    try:
+                        out = await self.registry.dispatch(tc.name, args, is_admin)
+                    except Exception as exc:
+                        # Keep known results in a protocol-valid batch. Never infer
+                        # whether the interrupted call produced side effects.
+                        for index, pending in enumerate(result.tool_calls[batch_done:]):
+                            tool_msg = {"role": "tool", "tool_call_id": pending.id, "content": (
+                                "ERROR: tool interrupted; outcome unknown, do not assume it failed."
+                                if index == 0 else "ERROR: tool not run after batch interruption.")}
+                            msgs.append(tool_msg)
+                            self._log_msg(session_key, tool_msg)
+                        msgs.extend(image_messages)
+                        for im in image_messages:
+                            self._log_msg(session_key, im)
+                        raise IncompleteToolBatch(
+                            tc.name, completed, len(result.tool_calls) - batch_done - 1) from exc
                 if cs is not None:
                     cs.tool(tc.name)
                 mark = "⚠️" if out.startswith("ERROR") else "✅"
@@ -603,6 +697,7 @@ class Agent:
                             "content": out[: self.cfg.max_tool_output_chars]}
                 msgs.append(tool_msg)
                 self._log_msg(session_key, tool_msg)
+                completed += 1
                 paths = _image_paths(out)
                 if paths:
                     im = {"role": "user",
@@ -615,17 +710,10 @@ class Agent:
                 self._log_msg(session_key, im)
         # Tool budget exhausted: one final call with tools disabled so the
         # user still gets a real answer built from what was gathered.
-        result = await self.llm.chat(self._hydrate(msgs), None)
+        result = await chat(None)
         reply = (strip_markup(result.content or "").strip()
                  or "(stopped: too many tool iterations)")
-        msgs.append({"role": "assistant", "content": reply})
-        self._log_msg(session_key, msgs[-1])
-        self._trim(msgs)
-        self._save(session_key)
-        if cs is not None:
-            cs.replies += 1
-            self.stats.save(session_key)
-        return reply
+        return self._finish_reply(session_key, msgs, reply)
 
     def _assistant_tool_msg(self, result: LLMResult) -> dict:
         return {

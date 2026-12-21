@@ -13,7 +13,9 @@ from typing import Any, Literal
 import discord
 from discord import app_commands
 
-from .agent import Agent
+from .agent import (
+    ANSWER_RETRY_SECONDS, Agent, AnswerCheckpoint, AnswerUnavailable, IncompleteToolBatch,
+)
 from .catchup import LIVE_SEEN_LIMIT, CatchupRunner
 from .config import Config, load_config
 from .mcp_bridge import MCPManager
@@ -96,19 +98,19 @@ class TransparentProgress:
             log.warning("progress trail failed (%s) — dropping it for this turn", e)
             raise  # the agent catches this and disables the callback
 
-    async def finish(self, reply: str) -> None:
-        """Swap the last progress message for the real answer."""
+    async def finish(self, reply: str, *, view: discord.ui.View | None = None) -> None:
+        """Swap the last progress message for the answer or failure notice."""
+        first, *rest = _split_message(reply.strip() or "(empty reply)")
+        kwargs = {"view": view} if view is not None else {}
         if self.dead or self.msg is None:
-            for chunk in _split_message(reply):
-                await self.channel.send(chunk)
-            return
-        chunks = _split_message(reply.strip() or "(empty reply)")
-        try:
-            await self.msg.edit(content=chunks[0])
-        except discord.HTTPException as e:
-            log.warning("progress finish: edit failed (%s); sending instead", e)
-            await self.channel.send(chunks[0])
-        for chunk in chunks[1:]:
+            await self.channel.send(first, **kwargs)
+        else:
+            try:
+                await self.msg.edit(content=first, **kwargs)
+            except discord.HTTPException as e:
+                log.warning("progress finish: edit failed (%s); sending instead", e)
+                await self.channel.send(first, **kwargs)
+        for chunk in rest:
             await self.channel.send(chunk)
 
 
@@ -364,6 +366,57 @@ class ApproveView(discord.ui.View):
         return True
 
 
+class RetryAnswerView(discord.ui.View):
+    """Retry generation in the original channel, not the original tool loop."""
+
+    def __init__(self, bot: AgentBot, checkpoint: AnswerCheckpoint,
+                 react: ReactionState | None) -> None:
+        super().__init__(timeout=ANSWER_RETRY_SECONDS)
+        self.bot = bot
+        self.checkpoint = checkpoint
+        self.react = react
+        self.busy = False
+
+    @discord.ui.button(label="Retry answer", style=discord.ButtonStyle.primary)
+    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        user = interaction.user.id
+        guild = interaction.guild_id
+        if (str(user) != self.checkpoint.user_id
+                or str(interaction.channel_id) != self.checkpoint.session_key
+                or (self.bot._user_allow and user not in self.bot._user_allow)
+                or (guild is not None and self.bot._guild_allow and guild not in self.bot._guild_allow)):
+            await interaction.response.send_message("Only the original requester can retry here.", ephemeral=True)
+            return
+        if self.busy:
+            await interaction.response.send_message("Already retrying this answer.", ephemeral=True)
+            return
+        self.busy = True
+        try:
+            await interaction.response.defer()
+            try:
+                reply = await self.bot.agent.retry_answer(
+                    self.checkpoint, session_key=str(interaction.channel_id), user_id=str(user))
+            except Exception as exc:
+                log.warning("answer retry failed (%s)", type(exc).__name__)
+                await interaction.followup.send(
+                    "Could not generate an answer. No tools were rerun.", ephemeral=True)
+                return
+            if reply is None:
+                self.stop()
+                await interaction.edit_original_response(
+                    content="Retry expired or the conversation moved on. No tools were rerun.", view=None)
+                return
+            self.stop()
+            first, *rest = _split_message(reply)
+            await interaction.edit_original_response(content=first, view=None)
+            for chunk in rest:
+                await interaction.followup.send(chunk)
+            if self.react is not None:
+                await self.react.replace_error()
+        finally:
+            self.busy = False
+
+
 class ReactionState:
     """Reaction lifecycle on the user's message (discord.reactions).
 
@@ -400,6 +453,18 @@ class ReactionState:
                 self.emoji_error if failed else self.emoji_done)
         except discord.HTTPException as e:
             log.warning("done reaction failed (%s)", e)
+
+    async def replace_error(self) -> None:
+        if not self.started:
+            return
+        try:
+            await self.message.remove_reaction(self.emoji_error, self.user)
+        except discord.HTTPException:
+            pass
+        try:
+            await self.message.add_reaction(self.emoji_done)
+        except discord.HTTPException:
+            pass
 
 
 class AgentBot(discord.Client):
@@ -886,6 +951,7 @@ class AgentBot(discord.Client):
             react = ReactionState(message, self.cfg.discord, self.user)
             await react.start()
         failed = False
+        retry_view = None
         async with target.typing():
             editor = None
             if self.cfg.discord.transparent:
@@ -898,10 +964,31 @@ class AgentBot(discord.Client):
                 reply = await self.agent.run(str(target.id), payload, is_admin=is_admin,
                                              user_id=str(message.author.id),
                                              progress=editor.event if editor is not None else None)
-            except Exception as e:
-                log.exception("agent run failed")
-                reply = f"⚠️ agent error: `{e}`"
+            except AnswerUnavailable as exc:
+                log.warning("model failed after tool results (%s)", type(exc.__cause__).__name__)
+                retry_view = RetryAnswerView(self, exc.checkpoint, react)
+                reply = (f"⚠️ Model could not answer after receiving {exc.checkpoint.completed} "
+                         "tool result(s). Retry answer uses those results without running tools again.")
                 failed = True
+            except IncompleteToolBatch as exc:
+                log.warning("tool batch interrupted (%s)", type(exc.__cause__).__name__)
+                tool = exc.tool_name if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", exc.tool_name) else "tool"
+                reply = (f"⚠️ Tool batch interrupted: {exc.completed} result(s) received; "
+                         f"`{tool}` outcome is unknown; {exc.pending} later call(s) not run. "
+                         "Check what happened before sending the request again.")
+                failed = True
+            except Exception as exc:
+                log.warning("agent run failed (%s)", type(exc).__name__)
+                reply = "⚠️ agent error: the request could not be completed."
+                failed = True
+        if retry_view is not None:
+            if react is not None:
+                await react.finish(failed=True)
+            if editor is not None:
+                await editor.finish(reply, view=retry_view)
+            else:
+                await target.send(reply, view=retry_view)
+            return
         if editor is not None:
             await editor.finish(reply.strip() or "(empty reply)")
         else:

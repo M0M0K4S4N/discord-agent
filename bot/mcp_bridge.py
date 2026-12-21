@@ -84,17 +84,21 @@ class _Worker:
                 self.ready.set()
                 while True:
                     kind, payload, fut = await self.q.get()
+                    if fut.cancelled():
+                        continue  # caller already timed out while this request was queued
                     try:
                         if kind == "list":
-                            res = await asyncio.wait_for(session.list_tools(), self.tool_timeout_s)
-                            fut.set_result(res.tools)
+                            res = (await asyncio.wait_for(session.list_tools(), self.tool_timeout_s)).tools
                         else:
                             tool_name, args = payload
                             res = await asyncio.wait_for(session.call_tool(tool_name, args),
                                                          self.tool_timeout_s)
-                            fut.set_result(res)
                     except Exception as e:
-                        fut.set_exception(e)
+                        if not fut.done():
+                            fut.set_exception(e)
+                    else:
+                        if not fut.done():
+                            fut.set_result(res)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -180,6 +184,8 @@ class MCPManager:
             return f"ERROR: no mcp server named '{server}'"
         try:
             res = await worker.request("call", (tool, args))
+        except TimeoutError:
+            raise  # remote outcome is unknown
         except Exception as e:
             return f"ERROR: {type(e).__name__}: {e}"
         parts: list[str] = []

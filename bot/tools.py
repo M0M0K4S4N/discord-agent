@@ -202,9 +202,12 @@ async def _run_shell(ctx: ToolContext, command: str, timeout_s: int = 60, workdi
     )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return "ERROR: command timed out"
+    except TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        raise
     text = out.decode("utf-8", errors="replace")
     return f"exit={proc.returncode}\n{text[:12000]}"
 
@@ -228,6 +231,8 @@ async def _send_file(ctx: ToolContext, path: str, caption: str = "") -> str:
         return f"ERROR: no such file: {path}"
     try:
         ok, detail = await ctx.send_files(sess.session_key, p, str(caption)[:1800])
+    except TimeoutError:
+        raise
     except Exception as e:
         return f"ERROR: send failed: {type(e).__name__}: {e}"
     if not ok:
@@ -874,6 +879,8 @@ class ToolRegistry:
             return f"ERROR: user declined or timed out — {name} was NOT executed"
         try:
             return str(await tool.handler(self.ctx, **args))
+        except TimeoutError:
+            raise  # execution may have had side effects; stop the batch
         except TypeError as e:
             return f"ERROR: bad arguments for {name}: {e}"
         except Exception as e:
