@@ -150,6 +150,49 @@ class Agent:
         return self.sessions.setdefault(key, [])
 
     @staticmethod
+    def _repair_tool_history(msgs: list[dict]) -> bool:
+        """Recover old/interrupted batches without replaying their tools."""
+        repaired: list[dict] = []
+        i = 0
+        while i < len(msgs):
+            m = msgs[i]
+            i += 1
+            if m.get("role") == "tool":
+                continue  # orphan left by an older history trim
+            calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+            if not calls:
+                repaired.append(m)
+                continue
+
+            replies: list[dict] = []
+            images: list[dict] = []
+            while i < len(msgs):
+                item = msgs[i]
+                if item.get("role") == "tool":
+                    replies.append(item)
+                elif (item.get("role") == "user" and item.get("image_paths")
+                      and isinstance(item.get("content"), str)
+                      and item["content"].startswith("[images returned by ")
+                      and item["content"].endswith(" — attached so you can see them]")):
+                    images.append(item)
+                else:
+                    break
+                i += 1
+
+            ids = {c.get("id") for c in calls}
+            reply_ids = {r.get("tool_call_id") for r in replies}
+            if None not in ids and "" not in ids and len(calls) == len(replies) == len(ids) and ids == reply_ids:
+                repaired.extend([m, *replies])
+            elif m.get("content"):
+                repaired.append({k: v for k, v in m.items() if k != "tool_calls"})
+            repaired.extend(images)
+
+        if repaired == msgs:
+            return False
+        msgs[:] = repaired
+        return True
+
+    @staticmethod
     def _strip_legacy_images(msgs: list[dict]) -> bool:
         """Older builds embedded base64 image_url parts in session history —
         each one is ~MB of dead weight in RAM, on disk and in every prompt.
@@ -315,17 +358,21 @@ class Agent:
         cfg = self.compression
         before = len(msgs)
         rest = list(msgs)
+        self._repair_tool_history(rest)
         keep_head: list[dict] = []
         if rest and rest[0].get("role") == "system":
             keep_head.append(rest.pop(0))
         if (len(rest) >= 2 and rest[0].get("role") == "user" and rest[1].get("role") == "assistant"
                 and not (isinstance(rest[0].get("content"), str)
                          and rest[0]["content"].startswith(COMPACTION_MARKER))):
-            keep_head += rest[:2]
-            rest = rest[2:]
+            end = 2
+            while end < len(rest) and rest[end].get("role") == "tool":
+                end += 1  # preserve the opening assistant's whole tool batch
+            keep_head += rest[:end]
+            rest = rest[end:]
         cut = max(0, len(rest) - max(int(cfg.protect_last_n), 4))
         while cut < len(rest) and rest[cut].get("role") == "tool":
-            cut += 1  # keep orphan tool results together with their group
+            cut += 1  # fold the entire batch rather than leaving orphan results
         if not any(m.get("role") == "user" for m in rest[cut:]):
             users = [i for i, m in enumerate(rest) if m.get("role") == "user"]
             if users:
@@ -473,6 +520,8 @@ class Agent:
                     progress = None
 
         msgs = self._session(session_key)
+        if self._repair_tool_history(msgs):
+            log.info("repaired invalid tool history for session %s", session_key)
         cs = self.stats.for_channel(session_key) if self.stats is not None else None
         if cs is not None:
             cs.messages += 1
@@ -530,6 +579,7 @@ class Agent:
             am = self._assistant_tool_msg(result)
             msgs.append(am)
             self._log_msg(session_key, am)
+            image_messages: list[dict] = []
             for tc in result.tool_calls:
                 args_brief = ("[redacted]" if tc.name == "memory_write"
                               else _args_brief(tc.arguments))
@@ -558,8 +608,11 @@ class Agent:
                     im = {"role": "user",
                           "content": f"[images returned by {tc.name} — attached so you can see them]",
                           "image_paths": paths}
-                    msgs.append(im)
-                    self._log_msg(session_key, im)
+                    image_messages.append(im)
+            # User-role image attachments cannot interrupt a batch of tool results.
+            for im in image_messages:
+                msgs.append(im)
+                self._log_msg(session_key, im)
         # Tool budget exhausted: one final call with tools disabled so the
         # user still gets a real answer built from what was gathered.
         result = await self.llm.chat(self._hydrate(msgs), None)
@@ -591,5 +644,7 @@ class Agent:
             return
         has_system = bool(msgs) and msgs[0]["role"] == "system"
         rest = msgs[1:] if has_system else msgs
-        keep = rest[-(limit - 1 if has_system else limit):]
-        msgs[:] = ([msgs[0]] if has_system else []) + keep
+        cut = max(0, len(rest) - max(1, limit - int(has_system)))
+        while cut < len(rest) and rest[cut].get("role") == "tool":
+            cut += 1
+        msgs[:] = ([msgs[0]] if has_system else []) + rest[cut:]
