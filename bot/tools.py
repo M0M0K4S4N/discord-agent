@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import signal
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -196,16 +198,29 @@ async def _list_files(ctx: ToolContext, path: str = ".") -> str:
 
 async def _run_shell(ctx: ToolContext, command: str, timeout_s: int = 60, workdir: str = ".") -> str:
     cwd = _jailed(ctx, workdir)
-    proc = await asyncio.create_subprocess_shell(
-        command, cwd=cwd,
+    spawn = asyncio.create_task(asyncio.create_subprocess_shell(
+        command, cwd=cwd, start_new_session=(os.name == "posix"),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-    )
+    ))
     try:
+        proc = await asyncio.shield(spawn)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout_s)
-    except TimeoutError:
+    except (TimeoutError, asyncio.CancelledError) as exc:
         try:
-            proc.kill()
+            proc = await spawn  # acquire the process handle even if cancelled during spawn
+        except OSError:
+            raise exc from None
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
         except ProcessLookupError:
+            pass
+        # Reap the direct child and drain pipes unless a detached process holds them.
+        try:
+            await asyncio.wait_for(proc.communicate(), 1.0)
+        except TimeoutError:
             pass
         raise
     text = out.decode("utf-8", errors="replace")

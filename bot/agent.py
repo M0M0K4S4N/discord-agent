@@ -533,6 +533,14 @@ class Agent:
             token = set_tool_session(ToolSession(session_key, user_id, secrets))
             try:
                 return await self._run(session_key, user_text, is_admin, progress, secrets, user_id)
+            except asyncio.CancelledError:
+                # Tool results already observed remain available; cancellation is not rollback.
+                self._answer_checkpoints.pop(session_key, None)
+                try:
+                    self._save(session_key)
+                except OSError:
+                    log.exception("could not persist stopped turn for session %s", session_key)
+                raise
             finally:
                 if secrets is not None:
                     secrets.close()
@@ -557,7 +565,11 @@ class Agent:
                     "unfinished actions were completed. Explain anything still missing.")
                 prompt = [{"role": "system", "content": msgs[0]["content"] + "\n\n" + instruction}]
                 prompt.extend(m for m in msgs[1:] if m != {"role": "system", "content": MARKUP_NUDGE})
-                result = await self.llm.chat(self._hydrate(prompt), None)
+                try:
+                    result = await self.llm.chat(self._hydrate(prompt), None)
+                except asyncio.CancelledError:
+                    self._answer_checkpoints.pop(session_key, None)
+                    raise
                 reply = strip_markup(result.content).strip()
                 if result.tool_calls or not reply:
                     raise RuntimeError("model did not return an answer without tools")
@@ -659,55 +671,54 @@ class Agent:
             msgs.append(am)
             self._log_msg(session_key, am)
             image_messages: list[dict] = []
-            for batch_done, tc in enumerate(result.tool_calls):
-                args_brief = ("[redacted]" if tc.name == "memory_write"
-                              else _args_brief(tc.arguments))
-                log.info("tool call: %s(%s)", tc.name, args_brief)
-                call_line = f"🔧 {tc.name}({args_brief}) …"
-                await emit("call", call_line)
-                args, missing = expand_secrets(tc.arguments, secrets)
-                if missing:
-                    out = ("ERROR: secret(s) not found or expired (ask again "
-                           "with ask_secret): " + ", ".join(missing))
-                else:
-                    try:
+            batch_done = 0
+            in_dispatch = False
+            try:
+                for tc in result.tool_calls:
+                    args_brief = ("[redacted]" if tc.name == "memory_write"
+                                  else _args_brief(tc.arguments))
+                    log.info("tool call: %s(%s)", tc.name, args_brief)
+                    await emit("call", f"🔧 {tc.name}({args_brief}) …")
+                    args, missing = expand_secrets(tc.arguments, secrets)
+                    if missing:
+                        out = ("ERROR: secret(s) not found or expired (ask again "
+                               "with ask_secret): " + ", ".join(missing))
+                    else:
+                        in_dispatch = True
                         out = await self.registry.dispatch(tc.name, args, is_admin)
-                    except Exception as exc:
-                        # Keep known results in a protocol-valid batch. Never infer
-                        # whether the interrupted call produced side effects.
-                        for index, pending in enumerate(result.tool_calls[batch_done:]):
-                            tool_msg = {"role": "tool", "tool_call_id": pending.id, "content": (
-                                "ERROR: tool interrupted; outcome unknown, do not assume it failed."
-                                if index == 0 else "ERROR: tool not run after batch interruption.")}
-                            msgs.append(tool_msg)
-                            self._log_msg(session_key, tool_msg)
-                        msgs.extend(image_messages)
-                        for im in image_messages:
-                            self._log_msg(session_key, im)
-                        raise IncompleteToolBatch(
-                            tc.name, completed, len(result.tool_calls) - batch_done - 1) from exc
-                if cs is not None:
-                    cs.tool(tc.name)
-                mark = "⚠️" if out.startswith("ERROR") else "✅"
-                result_brief = ("[redacted]" if tc.name == "memory_read"
-                                else _result_brief(out))
-                await emit(
-                    "result", f"🔧 {tc.name}({args_brief}) {mark} {result_brief}")
-                tool_msg = {"role": "tool", "tool_call_id": tc.id,
-                            "content": out[: self.cfg.max_tool_output_chars]}
-                msgs.append(tool_msg)
-                self._log_msg(session_key, tool_msg)
-                completed += 1
-                paths = _image_paths(out)
-                if paths:
-                    im = {"role": "user",
-                          "content": f"[images returned by {tc.name} — attached so you can see them]",
-                          "image_paths": paths}
-                    image_messages.append(im)
-            # User-role image attachments cannot interrupt a batch of tool results.
-            for im in image_messages:
-                msgs.append(im)
-                self._log_msg(session_key, im)
+                        in_dispatch = False
+                    if cs is not None:
+                        cs.tool(tc.name)
+                    tool_msg = {"role": "tool", "tool_call_id": tc.id,
+                                "content": out[: self.cfg.max_tool_output_chars]}
+                    msgs.append(tool_msg)
+                    self._log_msg(session_key, tool_msg)
+                    batch_done += 1
+                    completed += 1
+                    paths = _image_paths(out)
+                    if paths:
+                        image_messages.append({"role": "user",
+                                               "content": f"[images returned by {tc.name} — attached so you can see them]",
+                                               "image_paths": paths})
+                    mark = "⚠️" if out.startswith("ERROR") else "✅"
+                    brief = "[redacted]" if tc.name == "memory_read" else _result_brief(out)
+                    await emit("result", f"🔧 {tc.name}({args_brief}) {mark} {brief}")
+            except (Exception, asyncio.CancelledError) as exc:
+                remaining = result.tool_calls[batch_done:]
+                for index, pending in enumerate(remaining):
+                    tool_msg = {"role": "tool", "tool_call_id": pending.id, "content": (
+                        "ERROR: tool interrupted; outcome unknown, do not assume it failed."
+                        if index == 0 and in_dispatch else "ERROR: tool not run after batch interruption.")}
+                    msgs.append(tool_msg)
+                    self._log_msg(session_key, tool_msg)
+                if not isinstance(exc, asyncio.CancelledError) and in_dispatch:
+                    raise IncompleteToolBatch(remaining[0].name, completed, len(remaining) - 1) from exc
+                raise
+            finally:
+                # User-role image attachments cannot interrupt a batch of tool results.
+                msgs.extend(image_messages)
+                for im in image_messages:
+                    self._log_msg(session_key, im)
         # Tool budget exhausted: one final call with tools disabled so the
         # user still gets a real answer built from what was gathered.
         result = await chat(None)

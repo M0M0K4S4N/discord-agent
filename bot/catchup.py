@@ -27,6 +27,8 @@ from typing import Any
 
 import discord
 
+from .turns import STOP_ACK, SessionTurns, is_stop_request
+
 log = logging.getLogger("catchup")
 
 # channels whose messages are already answered by the live pipeline
@@ -39,6 +41,8 @@ def qualifies(m: Any, bot_id: int, scope: str, allow_users: set[int]) -> bool:
         return False
     if allow_users and m.author.id not in allow_users:
         return False  # the live pipeline ignores them too
+    if not getattr(m, "attachments", None) and is_stop_request(m.content, bot_id):
+        return False  # stop applies only to work running at the time of delivery
     if scope == "mention":
         return any(x.id == bot_id for x in m.mentions)
     return True
@@ -87,8 +91,9 @@ def split_reply(text: str, limit: int = 2000) -> list[str]:
 class CatchupRunner:
     """Runs once per process, on the first READY."""
 
-    def __init__(self, gateway: Any):
+    def __init__(self, gateway: Any, turns: SessionTurns | None = None):
         self.g = gateway
+        self._turns = turns if turns is not None else SessionTurns()
         self._started = False
 
     # -- wiring -----------------------------------------------------------
@@ -190,10 +195,19 @@ class CatchupRunner:
 
         log.info("catch-up: %d missed message(s) in channel %s", len(fetched), key)
         prompt = build_prompt([render(m) for m in fetched], remaining)
+        with self._turns.track(key):
+            await self._answer(channel, key, prompt, len(fetched))
+
+        # Explicitly stopped digests also advance: never replay a stopped tool run.
+        for m in fetched:
+            hist.append(key, "user", render(m), ts=m.created_at.timestamp())
+        hist.catchup_set(key, str(fetched[-1].id))
+
+    async def _answer(self, channel: Any, key: str, prompt: str, count: int) -> None:
         trail: Any = None
         try:
             trail = await channel.send(
-                f"🛰 catch-up — กำลังอ่านข้อความที่พลาดไป {len(fetched)} ข้อความ…")
+                f"🛰 catch-up — กำลังอ่านข้อความที่พลาดไป {count} ข้อความ…")
             reply = await self.g.agent.run(key, prompt)
             first_msg = None
             for chunk in split_reply(reply):
@@ -206,7 +220,14 @@ class CatchupRunner:
                     pass
             if trail is not None:
                 await trail.edit(
-                    content=f"🛰 catch-up — ตอบกลับข้อความที่พลาด {len(fetched)} ข้อความแล้ว ✅")
+                    content=f"🛰 catch-up — ตอบกลับข้อความที่พลาด {count} ข้อความแล้ว ✅")
+        except asyncio.CancelledError:
+            if trail is not None:
+                try:
+                    await trail.edit(content=STOP_ACK)
+                except discord.HTTPException:
+                    pass
+            raise
         except Exception:
             if trail is not None:
                 try:
@@ -215,9 +236,3 @@ class CatchupRunner:
                 except discord.HTTPException:
                     pass
             raise
-
-        # archive the missed messages verbatim + advance progress only after
-        # a successful reply, so a failure retries on the next boot
-        for m in fetched:
-            hist.append(key, "user", render(m), ts=m.created_at.timestamp())
-        hist.catchup_set(key, str(fetched[-1].id))

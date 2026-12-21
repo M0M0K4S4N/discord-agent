@@ -22,6 +22,7 @@ from .mcp_bridge import MCPManager
 from .secrets import SecretStore
 from .skills import SkillRegistry
 from .tools import ToolRegistry, current_tool_session
+from .turns import NO_ACTIVE_TURN, STOP_ACK, SessionTurns, is_stop_request
 from .webui import WebUI
 
 log = logging.getLogger("gateway")
@@ -97,6 +98,13 @@ class TransparentProgress:
             self.dead = True
             log.warning("progress trail failed (%s) — dropping it for this turn", e)
             raise  # the agent catches this and disables the callback
+
+    async def cancel(self) -> None:
+        if self.msg is not None and not self.dead:
+            try:
+                await self.msg.edit(content=STOP_ACK, view=None)
+            except discord.HTTPException:
+                pass
 
     async def finish(self, reply: str, *, view: discord.ui.View | None = None) -> None:
         """Swap the last progress message for the answer or failure notice."""
@@ -197,6 +205,15 @@ async def _save_attachment(att, save_dir) -> str | None:
         return None
 
 
+async def _close_cancelled_prompt(view, note: str) -> None:
+    view.stop()
+    if view.message is not None:
+        try:
+            await view.message.edit(content=note + "\n" + STOP_ACK, view=None)
+        except discord.HTTPException:
+            pass
+
+
 class SecretModal(discord.ui.Modal):
     """Popup the requesting user fills in; the value goes to the store only."""
 
@@ -263,6 +280,8 @@ class AskUserModal(discord.ui.Modal):
         self.add_item(self.answer_input)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not await self.ask_view._check(interaction):
+            return
         self.ask_view.answer = self.answer_input.value
         self.ask_view.got.set()
         await interaction.response.send_message(
@@ -314,8 +333,8 @@ class AskUserView(discord.ui.View):
         if self.asker_id is not None and interaction.user.id != self.asker_id:
             await interaction.response.send_message("คำถามนี้เป็นของคนอื่น", ephemeral=True)
             return False
-        if self.got.is_set():
-            await interaction.response.send_message("ตอบไปแล้ว", ephemeral=True)
+        if self.is_finished() or self.got.is_set():
+            await interaction.response.send_message("คำถามนี้ปิดแล้ว", ephemeral=True)
             return False
         return True
 
@@ -360,7 +379,7 @@ class ApproveView(discord.ui.View):
         if self.asker_id is not None and interaction.user.id != self.asker_id:
             await interaction.response.send_message("คำขอนี้เป็นของคนอื่น", ephemeral=True)
             return False
-        if self.decided.is_set():
+        if self.is_finished() or self.decided.is_set():
             await interaction.response.send_message("ตัดสินใจไปแล้ว", ephemeral=True)
             return False
         return True
@@ -392,29 +411,42 @@ class RetryAnswerView(discord.ui.View):
             return
         self.busy = True
         try:
-            await interaction.response.defer()
-            try:
-                reply = await self.bot.agent.retry_answer(
-                    self.checkpoint, session_key=str(interaction.channel_id), user_id=str(user))
-            except Exception as exc:
-                log.warning("answer retry failed (%s)", type(exc).__name__)
-                await interaction.followup.send(
-                    "Could not generate an answer. No tools were rerun.", ephemeral=True)
-                return
-            if reply is None:
-                self.stop()
-                await interaction.edit_original_response(
-                    content="Retry expired or the conversation moved on. No tools were rerun.", view=None)
-                return
-            self.stop()
-            first, *rest = _split_message(reply)
-            await interaction.edit_original_response(content=first, view=None)
-            for chunk in rest:
-                await interaction.followup.send(chunk)
-            if self.react is not None:
-                await self.react.replace_error()
+            with self.bot._turns.track(self.checkpoint.session_key, user):
+                try:
+                    await self._retry(interaction, user)
+                except asyncio.CancelledError:
+                    self.stop()
+                    if interaction.message is not None:
+                        try:
+                            await interaction.message.edit(content=STOP_ACK, view=None)
+                        except discord.HTTPException:
+                            pass
+                    raise
         finally:
             self.busy = False
+
+    async def _retry(self, interaction: discord.Interaction, user: int) -> None:
+        await interaction.response.defer()
+        try:
+            reply = await self.bot.agent.retry_answer(
+                self.checkpoint, session_key=str(interaction.channel_id), user_id=str(user))
+        except Exception as exc:
+            log.warning("answer retry failed (%s)", type(exc).__name__)
+            await interaction.followup.send(
+                "Could not generate an answer. No tools were rerun.", ephemeral=True)
+            return
+        if reply is None:
+            self.stop()
+            await interaction.edit_original_response(
+                content="Retry expired or the conversation moved on. No tools were rerun.", view=None)
+            return
+        self.stop()
+        first, *rest = _split_message(reply)
+        await interaction.edit_original_response(content=first, view=None)
+        for chunk in rest:
+            await interaction.followup.send(chunk)
+        if self.react is not None:
+            await self.react.replace_error()
 
 
 class ReactionState:
@@ -441,13 +473,17 @@ class ReactionState:
         except discord.HTTPException as e:
             log.warning("working reaction failed (%s); no reactions this turn", e)
 
+    async def clear_working(self) -> None:
+        if self.started:
+            try:
+                await self.message.remove_reaction(self.emoji_working, self.user)
+            except discord.HTTPException:
+                pass
+
     async def finish(self, failed: bool = False) -> None:
         if not self.started:
             return
-        try:
-            await self.message.remove_reaction(self.emoji_working, self.user)
-        except discord.HTTPException:
-            pass  # working mark may be stuck; still try the done mark
+        await self.clear_working()
         try:
             await self.message.add_reaction(
                 self.emoji_error if failed else self.emoji_done)
@@ -482,7 +518,8 @@ class AgentBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
         self.webui: WebUI | None = None
         self.dashboard: Any | None = None  # set by main.py when dashboard.enabled
-        self.catchup = CatchupRunner(self)
+        self._turns = SessionTurns()
+        self.catchup = CatchupRunner(self, self._turns)
         self._live_seen: set[int] = set()  # message ids answered by the live pipeline
         self._admin_ids = {int(u) for u in cfg.discord.admin_users}
         self._admin_commands = {str(c).lower() for c in cfg.discord.admin_commands}
@@ -598,6 +635,9 @@ class AgentBot(discord.Client):
             return False, f"could not post the prompt ({e})"
         try:
             await asyncio.wait_for(view.got.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            await _close_cancelled_prompt(view, note)
+            raise
         except asyncio.TimeoutError:
             view.stop()
             try:
@@ -640,6 +680,9 @@ class AgentBot(discord.Client):
             return False, f"could not post the question ({e})"
         try:
             await asyncio.wait_for(view.got.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            await _close_cancelled_prompt(view, note)
+            raise
         except asyncio.TimeoutError:
             try:
                 await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับคำตอบ",
@@ -679,6 +722,9 @@ class AgentBot(discord.Client):
             return False
         try:
             await asyncio.wait_for(view.decided.wait(), timeout=timeout)
+        except asyncio.CancelledError:
+            await _close_cancelled_prompt(view, note)
+            raise
         except asyncio.TimeoutError:
             try:
                 await view.message.edit(content=note + "\n⏱ หมดเวลา — ไม่ได้รับอนุมัติ",
@@ -891,14 +937,24 @@ class AgentBot(discord.Client):
         Wired to Reminders.agent by main.py, so a schedule with action='agent' can
         wake the model on a timer (a reminder with action='say' just posts text).
         """
-        try:
-            ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
-        except Exception as e:
-            log.warning("scheduled task: channel %s unavailable (%s)", channel_id, e)
-            return False
-        editor = None
-        if self.cfg.discord.transparent and getattr(ch, "send", None) is not None:
-            editor = TransparentProgress(ch)
+        key = str(channel_id)
+        with self._turns.track(key):
+            try:
+                ch = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+            except Exception as e:
+                log.warning("scheduled task: channel %s unavailable (%s)", channel_id, e)
+                return False
+            editor = TransparentProgress(ch) if self.cfg.discord.transparent and hasattr(ch, "send") else None
+            try:
+                return await self._answer_scheduled(ch, key, prompt, editor)
+            except asyncio.CancelledError:
+                if editor is not None:
+                    await editor.cancel()
+                raise
+        return False
+
+    async def _answer_scheduled(self, ch, channel_id: str, prompt: str,
+                                editor: TransparentProgress | None) -> bool:
         try:
             reply = await self.agent.run(
                 str(channel_id), f"[scheduled task] {prompt}", is_admin=True,
@@ -934,10 +990,29 @@ class AgentBot(discord.Client):
             self._live_seen.clear()  # session-lifetime guard, restarts reset it
         if self._user_allow and message.author.id not in self._user_allow:
             return
+        if not message.attachments and is_stop_request(message.content, self.user.id):
+            await self._stop_message(message)
+            return
         target = await self._route(message)
         if target is None:
             return
-        text = self._clean(message.content)
+        with self._turns.track(str(target.id), message.author.id):
+            await self._answer_message(message, target, self._clean(message.content))
+
+    async def _stop_message(self, message: discord.Message) -> None:
+        channel = message.channel
+        guild = message.guild
+        if guild is not None and self._guild_allow and guild.id not in self._guild_allow:
+            return
+        if self._turns.stop(str(channel.id), message.author.id,
+                            is_admin=self._is_admin(message.author.id)):
+            await channel.send(STOP_ACK)
+        elif (isinstance(channel, discord.DMChannel) or self.user in message.mentions
+              or (isinstance(channel, discord.Thread) and channel.owner_id == self.user.id)
+              or (guild is not None and not self.cfg.discord.require_mention)):
+            await channel.send(NO_ACTIVE_TURN)
+
+    async def _answer_message(self, message, target, text: str) -> None:
         text = await _referenced_context(message, target) + text
         has_attachments = bool(message.attachments)
         if not text.strip() and not has_attachments:
@@ -949,13 +1024,22 @@ class AgentBot(discord.Client):
         react = None
         if self.cfg.discord.reactions:
             react = ReactionState(message, self.cfg.discord, self.user)
-            await react.start()
+        editor = TransparentProgress(target) if self.cfg.discord.transparent else None
+        try:
+            if react is not None:
+                await react.start()
+            await self._answer_live(message, target, text, is_admin, react, editor)
+        except asyncio.CancelledError:
+            if editor is not None:
+                await editor.cancel()
+            if react is not None:
+                await react.clear_working()
+            raise
+
+    async def _answer_live(self, message, target, text, is_admin, react, editor) -> None:
         failed = False
         retry_view = None
         async with target.typing():
-            editor = None
-            if self.cfg.discord.transparent:
-                editor = TransparentProgress(target)
             try:
                 payload = await build_message_payload(
                     text, message.attachments,

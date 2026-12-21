@@ -12,6 +12,7 @@ import discord
 
 from bot.config import DiscordCfg
 from bot.gateway import AgentBot, ReactionState
+from bot.turns import SessionTurns
 
 
 def _resp():
@@ -69,6 +70,7 @@ def make_gateway(cfg, agent, events):
     # Client.user reads self._connection.user — fake the whole chain
     g._connection = SimpleNamespace(user=SimpleNamespace(id=999))
     g._live_seen = set()
+    g._turns = SessionTurns()
     g._user_allow = set()
     g._is_admin = lambda uid: True
     g.registry = SimpleNamespace(ctx=SimpleNamespace(plugins=None))
