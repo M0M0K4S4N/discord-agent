@@ -41,9 +41,10 @@ def test_slash_approval_requires_configured_admin_and_exact_revision(tmp_path):
 
         admin = interaction(42)
         await command.callback(admin, "inspect", "dice", revision, "main.py")
-        attachment = admin.response.send_message.await_args.kwargs["file"]
+        admin.response.defer.assert_awaited_once_with(ephemeral=True)
+        attachment = admin.followup.send.await_args.kwargs["file"]
         assert b"class Plugin" in attachment.fp.read()
-        assert admin.response.send_message.await_args.kwargs["ephemeral"]
+        assert admin.followup.send.await_args.kwargs["ephemeral"]
         assert not mgr.loaded
         await command.callback(admin, "approve", "dice", "1" * 12)
         assert "not the pending revision" in admin.followup.send.await_args.args[0]
@@ -53,6 +54,46 @@ def test_slash_approval_requires_configured_admin_and_exact_revision(tmp_path):
         assert await reg.dispatch("roll_dice", {}, is_admin=False) == "rolled: 1d6"
 
     asyncio.run(drive())
+
+
+def test_plugin_command_acknowledges_before_plugin_work(tmp_path):
+    mgr, reg = make(tmp_path)
+    revision = submit(mgr, "dice", {"main.py": HELLO_MAIN})
+    command = gateway(reg).tree.get_command("plugins")
+
+    async def drive():
+        for action, method in [("list", "list"), ("reload", "reload"),
+                               ("inspect", "read"), ("approve", "approve")]:
+            ctx = interaction(42)
+            original = getattr(mgr, method)
+
+            def checked(*args, **kwargs):
+                ctx.response.defer.assert_awaited_once_with(ephemeral=True)
+                return original(*args, **kwargs)
+
+            setattr(mgr, method, checked)
+            try:
+                await command.callback(ctx, action, "dice", revision)
+                ctx.followup.send.assert_awaited_once()
+                ctx.response.send_message.assert_not_awaited()
+            finally:
+                setattr(mgr, method, original)
+
+    asyncio.run(drive())
+
+
+def test_expired_plugin_approval_does_not_activate_revision(tmp_path):
+    mgr, reg = make(tmp_path)
+    revision = submit(mgr, "dice", {"main.py": HELLO_MAIN})
+    command = gateway(reg).tree.get_command("plugins")
+    ctx = interaction(42)
+    ctx.response.defer.side_effect = discord.NotFound(
+        MagicMock(status=404, reason="Not Found"),
+        {"code": 10062, "message": "Unknown interaction"},
+    )
+    asyncio.run(command.callback(ctx, "approve", "dice", revision))
+    assert mgr.pending_revision("dice") == revision and not mgr.loaded
+    ctx.followup.send.assert_not_awaited()
 
 
 def test_agent_can_submit_and_request_review_but_cannot_approve(tmp_path):

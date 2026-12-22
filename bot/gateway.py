@@ -914,28 +914,36 @@ class AgentBot(discord.Client):
                 await interaction.response.send_message("_plugins disabled_",
                                                         ephemeral=True)
                 return
+            if action not in {"list", "reload", "approve", "inspect"}:
+                await interaction.response.send_message(
+                    "Unknown action. Use list, inspect, reload, or approve.", ephemeral=True)
+                return
+            # Acknowledge before plugin loading or filesystem work.
+            try:
+                await interaction.response.defer(ephemeral=True)
+            except discord.NotFound as exc:
+                if exc.code != 10062:
+                    raise
+                log.warning("/plugins interaction expired before acknowledgement; action skipped")
+                return
             if action == "list":
                 out = plug.list()
             elif action == "reload":
                 out = plug.reload(name) if name else plug.reload_all()
             elif action == "approve":
-                await interaction.response.defer(ephemeral=True)
                 out = plug.approve(name, revision)
-                await interaction.followup.send(out[:1800], ephemeral=True,
-                                                allowed_mentions=discord.AllowedMentions.none())
-                return
-            elif action == "inspect":
+            else:
                 out = plug.read(name, path, revision, draft=True, limit=None)
                 if out and not out.startswith("ERROR:"):
-                    await interaction.response.send_message(
+                    await interaction.followup.send(
                         "Plugin revision source (or file list):",
                         file=discord.File(io.BytesIO(out.encode("utf-8")), "plugin-review.txt"),
-                        ephemeral=True)
+                        ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
                     return
-            else:
-                out = f"unknown action '{action}' (list, inspect, reload, approve)"
-            await interaction.response.send_message(out[:1800] or "(empty)", ephemeral=True,
-                                                    allowed_mentions=discord.AllowedMentions.none())
+            await interaction.followup.send(out[:1800] or "(empty)", ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
 
         @self.tree.command(name="reload",
                            description=self._describe(
