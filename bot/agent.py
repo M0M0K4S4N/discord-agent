@@ -675,7 +675,7 @@ class Agent:
             in_dispatch = False
             try:
                 for tc in result.tool_calls:
-                    args_brief = ("[redacted]" if tc.name == "memory_write"
+                    args_brief = ("[redacted]" if tc.name in {"memory_write", "plugin_create"}
                                   else _args_brief(tc.arguments))
                     log.info("tool call: %s(%s)", tc.name, args_brief)
                     await emit("call", f"🔧 {tc.name}({args_brief}) …")
@@ -701,7 +701,8 @@ class Agent:
                                                "content": f"[images returned by {tc.name} — attached so you can see them]",
                                                "image_paths": paths})
                     mark = "⚠️" if out.startswith("ERROR") else "✅"
-                    brief = "[redacted]" if tc.name == "memory_read" else _result_brief(out)
+                    brief = ("[redacted]" if tc.name in {"memory_read", "plugin_read", "plugin_create"}
+                             else _result_brief(out))
                     await emit("result", f"🔧 {tc.name}({args_brief}) {mark} {brief}")
             except (Exception, asyncio.CancelledError) as exc:
                 remaining = result.tool_calls[batch_done:]

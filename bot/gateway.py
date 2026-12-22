@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import logging
 import re
 import time
@@ -607,6 +608,48 @@ class AgentBot(discord.Client):
     async def notify_memory(self, channel_id: str) -> None:
         await self.notify_change("memory", channel_id)
 
+    async def notify_plugin_approval(self, channel_id: str, name: str, revision: str) -> bool:
+        """Tag configured bot admins who can see the originating guild channel."""
+        if not self._admin_ids:
+            return False
+        channel = self.get_channel(int(channel_id)) or await self.fetch_channel(int(channel_id))
+        if not isinstance(channel, discord.abc.GuildChannel | discord.Thread):
+            return False  # never forward a DM request to another channel
+        if not isinstance(channel, discord.abc.Messageable):
+            return False
+        if self._guild_allow and channel.guild.id not in self._guild_allow:
+            return False
+        users = []
+        for uid in sorted(self._admin_ids):
+            member = channel.guild.get_member(uid)
+            if member is None:
+                try:
+                    member = await channel.guild.fetch_member(uid)
+                except discord.HTTPException:
+                    continue
+            permissions = channel.permissions_for(member)
+            if not permissions.view_channel:
+                continue
+            if (isinstance(channel, discord.Thread) and channel.is_private()
+                    and not permissions.manage_threads):
+                try:
+                    await channel.fetch_member(uid)
+                except discord.HTTPException:
+                    continue
+            users.append(discord.Object(id=uid))
+            if len(users) == 20:
+                break
+        if not users:
+            return False
+        mentions = " ".join(f"<@{user.id}>" for user in users)
+        await channel.send(
+            f"{mentions} Plugin `{name}` revision `{revision}` is pending approval.\n"
+            f"`/plugins action:inspect name:{name} revision:{revision}`",
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False,
+                                                     users=users, replied_user=False),
+        )
+        return True
+
     async def ask_user_secret(self, channel_id: str, name: str, prompt: str,
                               asker_id: str | None) -> tuple[bool, str]:
         """Private prompt for the ask_secret tool: button + modal in the channel.
@@ -855,11 +898,16 @@ class AgentBot(discord.Client):
 
         @self.tree.command(name="plugins",
                            description=self._describe("Manage plugins", "plugins"))
-        @app_commands.describe(action="list | reload | approve",
-                               name="plugin name (for reload/approve)")
-        async def plugins_cmd(interaction: discord.Interaction,
-                              action: str = "list", name: str = ""):
+        @app_commands.describe(action="list | inspect | reload | approve",
+                               name="plugin name", revision="exact revision ID",
+                               path="source file to inspect (omit to list files)")
+        async def plugins_cmd(interaction: discord.Interaction, action: str = "list",
+                              name: str = "", revision: str = "", path: str = "."):
             if not await self._gate("plugins", interaction):
+                return
+            if action in {"approve", "inspect"} and not self._is_admin(interaction.user.id):
+                await interaction.response.send_message(
+                    "Plugin inspection and approval are admin only.", ephemeral=True)
                 return
             plug = self.registry.ctx.plugins
             if plug is None:
@@ -871,10 +919,23 @@ class AgentBot(discord.Client):
             elif action == "reload":
                 out = plug.reload(name) if name else plug.reload_all()
             elif action == "approve":
-                out = plug.approve(name)
+                await interaction.response.defer(ephemeral=True)
+                out = plug.approve(name, revision)
+                await interaction.followup.send(out[:1800], ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+                return
+            elif action == "inspect":
+                out = plug.read(name, path, revision, draft=True, limit=None)
+                if out and not out.startswith("ERROR:"):
+                    await interaction.response.send_message(
+                        "Plugin revision source (or file list):",
+                        file=discord.File(io.BytesIO(out.encode("utf-8")), "plugin-review.txt"),
+                        ephemeral=True)
+                    return
             else:
-                out = f"unknown action '{action}' (list, reload, approve)"
-            await interaction.response.send_message(out[:1800], ephemeral=True)
+                out = f"unknown action '{action}' (list, inspect, reload, approve)"
+            await interaction.response.send_message(out[:1800] or "(empty)", ephemeral=True,
+                                                    allowed_mentions=discord.AllowedMentions.none())
 
         @self.tree.command(name="reload",
                            description=self._describe(

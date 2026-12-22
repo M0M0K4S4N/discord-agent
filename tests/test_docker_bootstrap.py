@@ -24,7 +24,6 @@ def test_initialize_config_for_compose(tmp_path, monkeypatch):
     assert cfg.config_root == tmp_path
     assert cfg.workspace.is_dir()
     assert (cfg.skills_dirs[0] / "browser" / "SKILL.md").is_file()
-    assert not cfg.plugins.auto_approve
     browser = cfg.mcp_servers["agent-browser"]
     assert browser["command"] == "agent-browser"
     assert browser["args"] == ["mcp", "--tools", "core"]

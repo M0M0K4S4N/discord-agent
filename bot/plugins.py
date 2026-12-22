@@ -1,11 +1,8 @@
 """Plugin manager: discovery, validation, hot load/unload of in-process plugins.
 
-Safety model: plugins are admin-approved code running in-process with the
-bot's privileges. The manager enforces only mechanical safety — name/path
-validation, syntax checks before writing, api_version pinning, size caps,
-unique tool names — plus an optional approval gate (`plugins.auto_approve: false`)
-for plugins the agent creates at runtime. Everything a plugin *does* is its
-author's responsibility; the capability-scoped PluginContext is the fence.
+Plugins run in-process with the bot's privileges. Operator-installed packages
+are trusted; bot-authored code is stored separately and only runs after an
+admin approves an exact revision. PluginContext is not a sandbox.
 """
 
 from __future__ import annotations
@@ -13,23 +10,28 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import json
 import logging
+import os
 import re
 import shutil
 import sys
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from types import ModuleType
 
 import yaml
 
 from .plugin_api import API_VERSION, Plugin, PluginContext, PluginTool
+from .text_files import replace_text
 from .tools import Tool, ToolRegistry, current_tool_session
 
 log = logging.getLogger("plugins")
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
+REVISION_RE = re.compile(r"[0-9a-f]{12}")
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 ALLOWED_SUFFIXES = {".py", ".yaml", ".yml", ".md", ".txt", ".json"}
 DEFAULT_MANIFEST = (
@@ -63,37 +65,59 @@ class PluginManager:
         self.registry = registry
         self.loaded: dict[str, LoadedPlugin] = {}
         self.errors: dict[str, str] = {}  # last load error per plugin name
-        self.pending: set[str] = set()    # written but awaiting admin approval
         self._started = False             # gateway on_ready passed (tasks may run)
         self._dying: list[asyncio.Task] = []  # cancelled tasks awaiting a final gather
 
     # ---------- discovery / listing ----------
 
+    def _revision_root(self, name: str) -> Path:
+        return self.root / ".revisions" / name
+
+    def _state(self, name: str) -> dict[str, str]:
+        path = self._revision_root(name) / "state.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict) or any(
+            k not in {"active", "pending"} or not isinstance(v, str)
+            or not (REVISION_RE.fullmatch(v) or (k == "active" and v == "installed"))
+            for k, v in data.items()
+        ):
+            raise ValueError("invalid revision state")
+        return data
+
+    def _save_state(self, name: str, state: dict[str, str]) -> None:
+        replace_text(self._revision_root(name) / "state.json", json.dumps(state) + "\n")
+
     def discover(self) -> list[str]:
-        if not self.root.is_dir():
-            return []
-        return sorted(p.name for p in self.root.iterdir()
-                      if p.is_dir() and (p / "plugin.yaml").is_file())
+        roots = (self.root, self.root / ".revisions")
+        return sorted({p.name for root in roots if root.is_dir() for p in root.iterdir()
+                       if NAME_RE.fullmatch(p.name) and p.is_dir() and not p.is_symlink()
+                       and (p / ("plugin.yaml" if root == self.root else "state.json")).is_file()})
 
     def list(self) -> str:
-        names = sorted(set(self.discover()) | set(self.loaded) | set(self.pending)
-                       | set(self.errors))
+        names = sorted(set(self.discover()) | set(self.loaded) | set(self.errors))
         if not names:
             return "(no plugins — the agent can create one with plugin_create)"
         lines = []
         disabled = set(self.cfg.disabled or [])
-        for n in names:
-            lp = self.loaded.get(n)
-            if lp is not None:
-                lines.append(f"- {n}: loaded ({len(lp.tool_names)} tool(s))")
-            elif n in disabled:
-                lines.append(f"- {n}: disabled by config")
-            elif n in self.pending:
-                lines.append(f"- {n}: written, PENDING APPROVAL (/plugins approve {n})")
-            elif n in self.errors:
-                lines.append(f"- {n}: error: {self.errors[n]}")
-            else:
-                lines.append(f"- {n}: on disk, not loaded")
+        for name in names:
+            try:
+                state = self._state(name)
+            except (OSError, ValueError):
+                lines.append(f"- {name}: invalid revision state")
+                continue
+            lp = self.loaded.get(name)
+            status = ("disabled by config" if name in disabled else
+                      f"loaded ({len(lp.tool_names)} tool(s))" if lp else "not loaded")
+            if (active := state.get("active")) and active != "installed":
+                status += f", active revision {active}"
+            if pending := state.get("pending"):
+                status += f", PENDING APPROVAL: {pending}"
+            if name in self.errors:
+                status += f", error: {self.errors[name]}"
+            lines.append(f"- {name}: {status}")
         return "\n".join(lines)
 
     # ---------- loading ----------
@@ -111,46 +135,58 @@ class PluginManager:
                 ok += 1
         return f"{ok} loaded, {failed} failed, {disabled} disabled"
 
-    def _read_manifest(self, name: str) -> tuple[dict, str] | str:
-        pdir = self.root / name
+    def _read_manifest(self, name: str, pdir: Path) -> dict | str:
         manifest = pdir / "plugin.yaml"
+        if pdir.is_symlink() or manifest.is_symlink():
+            return f"ERROR: invalid source directory for plugin '{name}'"
         try:
             data = yaml.safe_load(manifest.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, ValueError, yaml.YAMLError) as e:
             return f"ERROR: bad plugin.yaml for '{name}': {e}"
         if not isinstance(data, dict):
             return f"ERROR: plugin.yaml for '{name}' must be a mapping"
-        return data, str(pdir)
+        return data
 
     def load(self, name: str) -> str:
         if not NAME_RE.fullmatch(name):
             return f"ERROR: invalid plugin name '{name}' (lowercase letters, digits, _)"
         if name in (self.cfg.disabled or []):
+            if name in self.loaded:
+                self.unload(name)
             return f"SKIP: plugin '{name}' is disabled by config"
-        if self.cfg.auto_approve is False and name in self.pending:
-            return (f"SKIP: plugin '{name}' is pending approval "
-                    f"(/plugins approve {name})")
-        cand, err = self._prepare(name)
+        try:
+            state = self._state(name)
+        except (OSError, ValueError):
+            return f"ERROR: invalid revision state for '{name}'"
+        active = state.get("active")
+        installed = self.root / name
+        if not active and "pending" in state:
+            return f"SKIP: plugin '{name}' is pending approval"
+        source = self._revision_root(name) / active if active and active != "installed" else installed
+        cand, err = self._prepare(name, source)
         if cand is None:
             return err
-        prev = self.loaded.pop(name, None)
+        prev = self.loaded.get(name)
         if prev is not None and not prev.self_test_error and cand.self_test_error:
-            # A version that is serving fine is never replaced by one whose own
-            # smoke test fails — that is exactly how a half-finished rewrite
-            # used to go live and start throwing at tool-call time.
-            self.loaded[name] = prev
-            self._discard_module(cand.module.__name__)
-            try:
-                cand.instance.teardown()
-            except Exception:  # noqa: BLE001 — never loaded, nothing to stop
-                pass
+            self._discard_candidate(cand)
             return (f"ERROR: self_test of plugin '{name}' failed: "
                     f"{cand.self_test_error} — kept the running version")
+        return self._activate(cand)
+
+    def _discard_candidate(self, cand: LoadedPlugin) -> None:
+        self._discard_module(cand.module.__name__)
+        try:
+            cand.instance.teardown()
+        except Exception:
+            log.exception("teardown of candidate '%s' failed", cand.name)
+
+    def _activate(self, cand: LoadedPlugin) -> str:
+        name = cand.name
+        prev = self.loaded.pop(name, None)
         if prev is not None:
             self._retire(prev)
         self.registry.add_plugin_tools(cand.tools)
         self.loaded[name] = cand
-        self.pending.discard(name)
         if cand.self_test_error:
             self.errors[name] = f"self_test failed: {cand.self_test_error}"
         else:
@@ -163,7 +199,7 @@ class PluginManager:
             msg += f" — WARNING: self_test failed: {cand.self_test_error}"
         return msg
 
-    def _prepare(self, name: str) -> tuple[LoadedPlugin | None, str]:
+    def _prepare(self, name: str, pdir: Path) -> tuple[LoadedPlugin | None, str]:
         """Build a candidate version without touching the live registry.
 
         Everything that can fail happens here — manifest, compile, import,
@@ -171,27 +207,28 @@ class PluginManager:
         candidate is known good. A broken rewrite therefore leaves the version
         that is already running in place instead of taking the plugin offline.
         """
-        m = self._read_manifest(name)
+        m = self._read_manifest(name, pdir)
         if isinstance(m, str):
             return None, m
-        data, _ = m
-        ver = data.get("api_version")
+        ver = m.get("api_version")
         if ver != API_VERSION:
             return None, (f"ERROR: plugin '{name}' needs api_version {ver}, "
                           f"this bot speaks {API_VERSION}")
-        entry = str(data.get("entry") or "main.py")
-        pdir = self.root / name
+        entry = str(m.get("entry") or "main.py")
         entry_path = pdir / entry
+        if (Path(entry).suffix != ".py" or pdir.is_symlink()
+                or not entry_path.resolve().is_relative_to(pdir.resolve())):
+            return None, f"ERROR: invalid entry in plugin '{name}'"
         if not entry_path.is_file():
             return None, f"ERROR: entry '{entry}' not found in plugin '{name}'"
         try:
             source = entry_path.read_text(encoding="utf-8")
-            compile(source, str(entry_path), "exec")
+            code = compile(source, str(entry_path), "exec", dont_inherit=True)
         except SyntaxError as e:
             msg = f"SyntaxError in {entry}: {e.msg} (line {e.lineno})"
             self.errors[name] = msg
             return None, f"ERROR: {msg}"
-        except OSError as e:
+        except (OSError, ValueError) as e:
             return None, f"ERROR: cannot read {entry}: {e}"
 
         mod_name = f"botplug_{name}_{uuid.uuid4().hex[:6]}"
@@ -199,14 +236,14 @@ class PluginManager:
             spec = importlib.util.spec_from_file_location(mod_name, entry_path)
             module = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = module
-            spec.loader.exec_module(module)
+            exec(code, module.__dict__)
             cls = getattr(module, "Plugin", None)
             if cls is None:
                 raise ImportError(f"'{entry}' must define class Plugin")
             if not (isinstance(cls, type) and issubclass(cls, Plugin)):
                 raise ImportError("Plugin must subclass bot.plugin_api.Plugin")
             ctx = PluginContext(
-                name=name, dir=pdir,
+                name=name, dir=self.root / name, source_dir=pdir,
                 log=logging.getLogger(f"plugin.{name}"),
                 config=dict((self.cfg.config or {}).get(name, {})),
             )
@@ -229,7 +266,10 @@ class PluginManager:
                 return None, f"ERROR: plugin '{name}' tool name '{t.name}' is invalid"
             # The version being replaced still owns its names in the registry —
             # only a name belonging to *something else* is a real collision.
-            if any(x.name == t.name and x.name not in owned for x in self.registry.tools):
+            if t.name in names or any(
+                x.name == t.name and (x.name not in owned or not current or x not in current.tools)
+                for x in self.registry.tools
+            ):
                 self._discard_module(mod_name)
                 return None, (f"ERROR: tool name '{t.name}' (plugin '{name}') "
                               f"already exists — pick another")
@@ -237,6 +277,7 @@ class PluginManager:
             names.append(t.name)
 
         try:
+            instance.ctx.dir.mkdir(parents=True, exist_ok=True)
             instance.setup()
         except Exception as e:  # noqa: BLE001
             self._discard_module(mod_name)
@@ -270,7 +311,7 @@ class PluginManager:
             lp.instance.teardown()
         except Exception:  # noqa: BLE001 — a broken teardown must not block the swap
             log.exception("teardown of plugin '%s' failed", lp.name)
-        self.registry.remove_plugin_tools(lp.tool_names)
+        self.registry.remove_plugin_tools(lp.tools)
         self._discard_module(lp.module.__name__)
 
     def unload(self, name: str) -> str:
@@ -290,10 +331,10 @@ class PluginManager:
 
     def reload_all(self) -> str:
         names = self.discover()
-        if not names:
-            return "no plugins installed"
         for gone in [n for n in self.loaded if n not in names]:
             self.unload(gone)  # directory removed from disk
+        if not names:
+            return "no plugins installed"
         ok = failed = skipped = 0
         for n in names:
             msg = self.load(n)  # prepare-first: a broken version keeps the old one running
@@ -309,125 +350,150 @@ class PluginManager:
 
     def create(self, name: str, files: dict[str, str]) -> str:
         if not NAME_RE.fullmatch(name or ""):
-            return (f"ERROR: invalid plugin name '{name}' — use [a-z][a-z0-9_] "
-                    f"(2-32 chars)")
+            return f"ERROR: invalid plugin name '{name}' — use [a-z][a-z0-9_] (2-32 chars)"
         if not isinstance(files, dict) or not files:
             return "ERROR: files must be a non-empty {relative path: content} object"
         if len(files) > self.cfg.max_files:
             return f"ERROR: too many files ({len(files)} > max_files {self.cfg.max_files})"
-        pdir = self.root / name
+        updates = {}
         for rel, content in files.items():
-            p = PurePosixPath(str(rel))
-            if p.is_absolute() or ".." in p.parts or not p.parts:
+            path = PurePosixPath(str(rel))
+            if path.is_absolute() or any(x.startswith(".") for x in path.parts) or not path.parts:
                 return f"ERROR: invalid file path '{rel}'"
-            if p.suffix.lower() not in ALLOWED_SUFFIXES:
+            if path.suffix.lower() not in ALLOWED_SUFFIXES:
                 return (f"ERROR: file '{rel}' has an unsupported type — "
                         f"allowed: {', '.join(sorted(ALLOWED_SUFFIXES))}")
-            if len(str(content).encode("utf-8")) > self.cfg.max_file_bytes:
-                return (f"ERROR: file '{rel}' is over max_file_bytes "
-                        f"({self.cfg.max_file_bytes})")
-            if p.suffix.lower() == ".py":
+            if not isinstance(content, str):
+                return f"ERROR: file '{rel}' must be text"
+            if len(content.encode("utf-8")) > self.cfg.max_file_bytes:
+                return f"ERROR: file '{rel}' is over max_file_bytes ({self.cfg.max_file_bytes})"
+            if path.suffix.lower() == ".py":
                 try:
-                    compile(str(content), str(p), "exec")
-                except SyntaxError as e:
-                    return (f"ERROR: {rel}: SyntaxError: {e.msg} (line {e.lineno}) "
-                            f"— fix it and call plugin_create again")
-        was_loaded = name in self.loaded
-        snap = self._snapshot(name) if was_loaded else {}
-        pdir.mkdir(parents=True, exist_ok=True)
-        for rel, content in files.items():
-            target = pdir / str(rel)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(str(content), encoding="utf-8")
-        if not (pdir / "plugin.yaml").is_file():
-            (pdir / "plugin.yaml").write_text(DEFAULT_MANIFEST, encoding="utf-8")
-        if self.cfg.auto_approve is False:
-            self.pending.add(name)
-            return (f"plugin '{name}' written ({len(files)} file(s)) — PENDING "
-                    f"APPROVAL: an admin must run /plugins approve {name}")
-        msg = self.load(name)
-        if not msg.startswith("ERROR") or not snap:
-            return msg
-        # The rewrite did not load. Put the previous files back so the running
-        # version and the disk agree — a failed edit never half-lands.
-        self._restore(name, snap)
-        back = self.load(name)
-        return (f"{msg}\nThe previous version of '{name}' was restored ({back}). "
-                f"Fix the error and call plugin_create again.")
+                    compile(content, str(path), "exec")
+                except (SyntaxError, ValueError) as e:
+                    return f"ERROR: {rel}: SyntaxError: {e}"
+            updates[str(path)] = content
+        rdir = self._revision_root(name)
+        try:
+            state = self._state(name)
+            installed = self.root / name
+            if not state and (installed / "plugin.yaml").is_file():
+                state["active"] = "installed"
+            base = state.get("pending") or state.get("active")
+            if base == "installed":
+                base = None
+            if installed.is_symlink():
+                raise ValueError("plugin directory is a symlink")
+            source = rdir / base if base else installed
+            if base and not source.is_dir():
+                raise ValueError("base revision is missing")
+            snap = self._snapshot(source)
+            candidate = {**snap, **updates}
+            candidate.setdefault("plugin.yaml", DEFAULT_MANIFEST)
+            if base and candidate == snap:
+                if not state.get("pending"):
+                    return f"No changes to active revision {base} of plugin '{name}'"
+                revision = base
+            else:
+                revision = uuid.uuid4().hex[:12]
+                rdir.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=rdir) as tmp:
+                    staged = Path(tmp) / "source"
+                    staged.mkdir(mode=0o700)
+                    for rel, text in candidate.items():
+                        target = staged / rel
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_text(text, encoding="utf-8")
+                    os.rename(staged, rdir / revision)
+                self._save_state(name, {**state, "pending": revision})
+        except (OSError, ValueError) as e:
+            return f"ERROR: could not save plugin revision: {e}"
+        return (f"plugin '{name}' revision {revision} — PENDING APPROVAL\n"
+                f"/plugins action:approve name:{name} revision:{revision}")
 
-    def _snapshot(self, name: str) -> dict[str, str]:
-        """Read the text files of a plugin directory for rollback."""
-        pdir = self.root / name
+    @staticmethod
+    def _snapshot(pdir: Path) -> dict[str, str]:
         out: dict[str, str] = {}
-        if not pdir.is_dir():
-            return out
-        for p in pdir.rglob("*"):
-            if "__pycache__" in p.parts or not p.is_file():
+        for p in sorted(pdir.rglob("*")):
+            if any(x.startswith(".") or x == "__pycache__" for x in p.relative_to(pdir).parts):
                 continue
-            if p.suffix.lower() not in ALLOWED_SUFFIXES and p.name != "plugin.yaml":
-                continue
-            try:
-                out[str(p.relative_to(pdir))] = p.read_text(encoding="utf-8")
-            except OSError:
-                pass
+            if p.is_symlink():
+                raise ValueError("plugin source must not contain symlinks")
+            if p.is_file() and p.suffix.lower() in ALLOWED_SUFFIXES:
+                out[p.relative_to(pdir).as_posix()] = p.read_text(encoding="utf-8")
         return out
-
-    def _restore(self, name: str, snap: dict[str, str]) -> None:
-        """Write a snapshot back, dropping files the failed edit added."""
-        pdir = self.root / name
-        current = self._snapshot(name)
-        for rel in set(current) - set(snap):
-            try:
-                (pdir / rel).unlink()
-            except OSError:
-                pass
-        for rel, text in snap.items():
-            target = pdir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
 
     def delete(self, name: str) -> str:
         if not NAME_RE.fullmatch(name or ""):
             return f"ERROR: invalid plugin name '{name}'"
-        pdir = self.root / name
-        if name in self.loaded:
-            self.unload(name)
-        self.pending.discard(name)
+        paths = [path for path in (self.root / name, self._revision_root(name)) if path.is_dir()]
+        if not paths or any(path.is_symlink() for path in paths):
+            return f"ERROR: no deletable plugin '{name}'"
+        self.unload(name)
+        for path in paths:
+            shutil.rmtree(path)
         self.errors.pop(name, None)
-        if pdir.is_dir():
-            shutil.rmtree(pdir, ignore_errors=True)
-            return f"deleted plugin '{name}'"
-        return f"no plugin directory '{name}'"
+        return f"deleted plugin '{name}'"
 
-    def approve(self, name: str) -> str:
-        if self.cfg.auto_approve:
-            return "auto-approve is on — new plugins load immediately"
-        if name not in self.pending:
-            return f"plugin '{name}' is not pending approval"
-        self.pending.discard(name)  # before load(), or the pending guard skips it
-        return self.load(name)
+    def pending_revision(self, name: str) -> str | None:
+        if not NAME_RE.fullmatch(name or ""):
+            return None
+        try:
+            return self._state(name).get("pending")
+        except (OSError, ValueError):
+            return None
 
-    def read(self, name: str, rel: str = ".") -> str:
+    def approve(self, name: str, revision: str) -> str:
+        if not NAME_RE.fullmatch(name or "") or not REVISION_RE.fullmatch(revision or ""):
+            return "ERROR: specify a plugin name and an exact revision from /plugins list"
+        if name in (self.cfg.disabled or []):
+            return f"ERROR: plugin '{name}' is disabled by config"
+        try:
+            state = self._state(name)
+        except (OSError, ValueError):
+            return f"ERROR: invalid revision state for '{name}'"
+        if state.get("pending") != revision:
+            return f"ERROR: revision {revision} is not the pending revision for '{name}'"
+        cand, err = self._prepare(name, self._revision_root(name) / revision)
+        if cand is None:
+            return err
+        if cand.self_test_error:
+            self._discard_candidate(cand)
+            return f"ERROR: self_test failed: {cand.self_test_error} — revision not activated"
+        try:
+            self._save_state(name, {"active": revision})
+        except OSError as e:
+            self._discard_candidate(cand)
+            return f"ERROR: could not activate revision: {e}"
+        return f"{self._activate(cand)} — approved revision {revision}"
+
+    def read(self, name: str, rel: str = ".", revision: str = "", *,
+             draft: bool = False, limit: int | None = 20000) -> str:
         if not NAME_RE.fullmatch(name or ""):
             return f"ERROR: invalid plugin name '{name}'"
-        pdir = (self.root / name).resolve()
-        if not pdir.is_dir():
-            return f"ERROR: no plugin directory '{name}'"
-        p = (pdir / rel).resolve()
-        if not p.is_relative_to(pdir):
-            return "ERROR: path escapes the plugin directory"
-        if p.is_dir():
-            entries = sorted(e for e in p.iterdir() if e.name != "__pycache__")
-            if not entries:
-                return "(empty)"
-            return "\n".join(f"{e.name + '/' if e.is_dir() else e.name}" for e in entries)
-        if not p.is_file():
-            return f"no such file: {rel}"
         try:
-            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError as e:
-            return f"ERROR: {e}"
-        return "\n".join(f"{i + 1}|{line}" for i, line in enumerate(lines))[:20000]
+            state = self._state(name)
+            selected = revision or (state.get("pending") if draft else None) or state.get("active")
+            source = self.root / name
+            if selected and (selected != "installed" or revision):
+                if not REVISION_RE.fullmatch(selected):
+                    return "ERROR: invalid revision ID"
+                source = self._revision_root(name) / selected
+            if source.is_symlink() or not source.is_dir():
+                return f"ERROR: no plugin source for '{name}'"
+            pdir = source.resolve()
+            path = (pdir / rel).resolve()
+            if not path.is_relative_to(pdir):
+                return "ERROR: path escapes the plugin directory"
+            if path.is_dir():
+                entries = sorted(e for e in path.iterdir() if e.name != "__pycache__")
+                return "\n".join(f"{e.name + '/' if e.is_dir() else e.name}" for e in entries) or "(empty)"
+            if not path.is_file() or path.suffix.lower() not in ALLOWED_SUFFIXES:
+                return f"ERROR: no such source file: {rel}"
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except (OSError, ValueError):
+            return f"ERROR: could not read plugin source for '{name}'"
+        return "\n".join(f"{i + 1}|{line}" for i, line in enumerate(lines))[:limit]
 
     # ---------- lifecycle: tasks + message hook ----------
 
@@ -437,7 +503,12 @@ class PluginManager:
             self._start_tasks(lp)
 
     def _start_tasks(self, lp: LoadedPlugin) -> None:
-        for item in lp.instance.tasks() or []:
+        try:
+            items = lp.instance.tasks() or []
+        except Exception:
+            log.exception("listing tasks of plugin '%s' failed", lp.name)
+            return
+        for item in items:
             try:
                 # Accept a callable that makes the coroutine (preferred) or an
                 # already-created coroutine: `return [self._watch()]` is the shape

@@ -84,7 +84,6 @@ FORM_FIELDS: list[tuple[str, str, str, str]] = [
     ("reminders", "tz", "str", "Reminder timezone (bare times)"),
     ("reminders", "max_pending", "int", "Max pending reminders"),
     ("plugins", "enabled", "bool", "Plugins (restart to apply)"),
-    ("plugins", "auto_approve", "bool", "Auto-approve agent-created plugins"),
     ("knowledge", "enabled", "bool", "Knowledge base (restart to apply)"),
     ("knowledge", "db", "str", "SQLite file (restart to apply)"),
     ("knowledge", "search_limit", "int", "Default results per kb_search"),

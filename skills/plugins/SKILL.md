@@ -51,8 +51,12 @@ class Plugin(BasePlugin):
 
 1. `plugin_read("hello")` to see the template, `plugin_list` for current state.
 2. `plugin_create(name, files)` where `files` = `{relative path: full content}`.
-   It syntax-checks every `.py` before writing and hot-loads the result.
-   The return text is your feedback: on `SyntaxError` / traceback, fix the file and
-   call `plugin_create` again with corrected content (create = upsert + reload).
-3. Confirm with `plugin_list`, then use your new tool in conversation.
-4. `plugin_reload("name")` after manual edits; `plugin_delete("name")` removes one.
+   This saves a pending revision without running it. For changes, send only files
+   you want to replace. A new submission supersedes the previous pending revision.
+3. Report the revision ID and approval command. Set `notify_admin: true` on
+   submission only if the user asks to tag admins. For an existing draft, use
+   `plugin_request_approval(name)` instead. Never claim a draft is usable.
+4. Only a Discord admin can approve the exact revision. Until then an existing
+   plugin keeps using its active version. `plugin_read` defaults to the draft;
+   use the revision ID to read a specific snapshot. `plugin_reload` never
+   activates a pending revision. `plugin_delete` is admin-only.

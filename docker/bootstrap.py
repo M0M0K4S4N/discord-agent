@@ -30,7 +30,6 @@ def initialize(app: Path, data: Path) -> Path:
     settings["llm"]["base_url"] = os.environ.get("YUME_LLM_BASE_URL", "http://host.docker.internal:20128/v1")
     settings["llm"]["model"] = os.environ.get("YUME_LLM_MODEL", "auto")
     settings["webui"].update(enabled=True, host="0.0.0.0", token=token)
-    settings["plugins"]["auto_approve"] = False
     settings["mcp"]["servers"]["agent-browser"] = {
         "command": "agent-browser",
         "args": ["mcp", "--tools", "core"],

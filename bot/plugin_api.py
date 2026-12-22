@@ -25,6 +25,7 @@ class PluginContext:
     dir: Path                      # plugins/<name>/ — its own jail root
     log: logging.Logger            # logging.getLogger("plugin.<name>")
     config: dict = field(default_factory=dict)  # plugins.config.<name> from yaml
+    source_dir: Path | None = None  # read-only code/assets; can differ from dir
 
 
 @dataclass

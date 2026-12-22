@@ -261,9 +261,8 @@ data dir jailed to `plugins/<name>/`, and its own `plugins.config.<name>` dict;
 no gateway, no discord, no config tokens).
 
 The agent can **write plugins itself**: ask it for a capability and it uses
-`plugin_create` (files are syntax-checked before writing, hot-loaded, and any
-`SyntaxError`/traceback comes back to the model so it can fix and retry),
-`plugin_read`, `plugin_list`, `plugin_reload`, `plugin_delete`.
+`plugin_create` (syntax checks and revision submission), `plugin_read`,
+`plugin_list`, `plugin_reload`, and `plugin_delete` (admin only).
 `plugins/hello/` is a bundled template the agent starts from. Custom plugins
 under `plugins/` are local deployment files, not tracked in Git. For Docker,
 install them in the persisted `/data/plugins/` directory rather than baking them
@@ -290,24 +289,31 @@ class Plugin(BasePlugin):
 - Failure isolation: a plugin that fails to load is disabled with its traceback
   in `plugin_list` — the bot boots normally without it. `unload`/`reload` run
   `teardown()` and cancel background tasks before the fresh load.
-- **Draft-then-swap**: a new version is built and validated off to the side
-  (manifest, compile, import, tool names, `setup()`, `self_test()`) and only then
-  swapped in — a rewrite that fails leaves the version already serving in place.
-  If `plugin_create` fails to load, the previous files are restored on disk too.
-  One deliberate asymmetry: a failing `self_test()` on the *first* load warns and
-  keeps the plugin (boot may just have no network); on a *rewrite* it rejects the
-  version. Runtime errors inside a tool are a different class — they come back as
-  `ERROR: ...` strings and never take the bot down.
-- `/plugins list|reload|approve` (admin) manages plugins from Discord;
-  `plugins.auto_approve: false` holds agent-created plugins until you approve.
-- Security: plugins are admin-approved code in your own process — they can do
-  anything Python can. Only install plugins you (or the agent under your
-  approval) wrote; treat `auto_approve` accordingly.
+- Bot-created and bot-edited plugins always wait for admin approval. Revisions
+  are stored separately in `plugins/.revisions/` and survive restarts. Pending
+  code is not imported or loaded by reload; the previous active version keeps serving.
+- Find the revision using `/plugins action:list`. Review its file list with
+  `/plugins action:inspect name:<plugin> revision:<id>` and inspect individual
+  files using `path:<file>`. Activate with
+  `/plugins action:approve name:<plugin> revision:<id>`. Only configured bot
+  admins can inspect or approve through Discord. The command requires the exact
+  pending ID; a newer submission makes an older approval request stale.
+- If asked, the agent can tag visible bot admins in the originating guild channel
+  or thread, on submission or later with `plugin_request_approval`. It does not
+  forward approval requests from DMs to another room.
+- On approval, the loader imports and checks the submitted revision before
+  switching tools and tasks. Import, setup, or self-test failure leaves the prior
+  revision active and the proposed revision pending. Plugin data stays under
+  `ctx.dir`; revision assets are under `ctx.source_dir`.
+- Existing packages installed directly under `plugins/<name>/` are treated as
+  trusted operator-installed code. Review those directories before upgrading:
+  older releases did not persist whether a package was waiting for approval.
+  The legacy `plugins.auto_approve` setting is ignored. This is an approval
+  gate, not a sandbox: approved code runs with the bot's privileges.
 
 ```yaml
 plugins:
   enabled: true
-  auto_approve: true       # false = wait for /plugins approve
   disabled: []             # plugin names to skip at load
   config:                  # per-plugin settings -> ctx.config
     my_plugin:
@@ -559,7 +565,7 @@ The Discord command descriptions pick up the `(admin)` marker when the list chan
 - `/compact` — compress this channel's history into a summary now
 - `/reset` — clear this channel's conversation memory (RAM + `state/` file)
 - `/reload` — re-read config.yaml, skills and MCP servers
-- `/plugins <list|reload|approve> [name]` — manage plugins
+- `/plugins action:<list|inspect|reload|approve> [name] [revision] [path]` — manage plugins
 
 ## Endpoint quirks: tool calls in the text
 
@@ -587,7 +593,7 @@ Qwen-style `<tool_call>{"name": …}</tool_call>` blocks are recovered the same 
 - `run_shell` is disabled by default; when enabled it is admin-only and jailed to `workspace/`.
 - MCP servers can execute arbitrary code — only add servers you trust.
 - Plugins are arbitrary Python in your own process — only approve plugins you
-  trust (`plugins.auto_approve: false` requires explicit approval per plugin).
+  trust (bot-authored revisions require explicit admin approval).
 - File tools are path-jailed to `workspace/` and cannot escape it.
 
 ## Tests

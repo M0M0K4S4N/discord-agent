@@ -165,7 +165,6 @@ class RemindersCfg:
 class PluginsCfg:
     enabled: bool = True
     dir: str = "plugins"         # relative to config root; plugin packages live here
-    auto_approve: bool = True    # false: agent-created plugins wait for /plugins approve
     disabled: list[str] = field(default_factory=list)
     max_files: int = 20          # files accepted per plugin_create call
     max_file_bytes: int = 65536  # per-file size cap

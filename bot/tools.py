@@ -60,6 +60,7 @@ class ToolContext:
     # PUBLIC to the agent (unlike ask_secret) and comes back in `detail`
     ask_user: Callable[[str, str, list[str], str | None], Awaitable[tuple[bool, str]]] | None = None
     memory_notice: Callable[[str], Awaitable[None]] | None = None
+    plugin_notice: Callable[[str, str, str], Awaitable[bool]] | None = None
 
 
 @dataclass(frozen=True)
@@ -484,10 +485,28 @@ async def _kb_delete(ctx: ToolContext, id: str) -> str:
 
 # ---------- plugins ----------
 
-async def _plugin_create(ctx: ToolContext, name: str, files: dict) -> str:
+async def _plugin_create(ctx: ToolContext, name: str, files: dict, notify_admin: bool = False) -> str:
     if ctx.plugins is None:
         return "ERROR: plugins are disabled (plugins.enabled)"
-    return ctx.plugins.create(str(name), files or {})
+    result = ctx.plugins.create(str(name), files or {})
+    if not result.startswith("plugin '") or notify_admin is not True:
+        return result
+    return result + "\n" + await _plugin_request_approval(ctx, name)
+
+
+async def _plugin_request_approval(ctx: ToolContext, name: str) -> str:
+    revision = ctx.plugins.pending_revision(str(name)) if ctx.plugins is not None else None
+    if revision is None:
+        return "ERROR: no pending plugin revision"
+    sess = current_tool_session()
+    try:
+        if sess is not None and ctx.plugin_notice is not None:
+            async with asyncio.timeout(3):
+                if await ctx.plugin_notice(sess.session_key, name, revision):
+                    return f"Admins tagged in this conversation for revision {revision}."
+    except Exception:
+        log.warning("Could not deliver plugin approval notice")
+    return "Could not tag admins; ask an admin to review the saved revision."
 
 
 async def _plugin_list(ctx: ToolContext) -> str:
@@ -496,10 +515,10 @@ async def _plugin_list(ctx: ToolContext) -> str:
     return ctx.plugins.list()
 
 
-async def _plugin_read(ctx: ToolContext, name: str, path: str = ".") -> str:
+async def _plugin_read(ctx: ToolContext, name: str, path: str = ".", revision: str = "") -> str:
     if ctx.plugins is None:
         return "ERROR: plugins are disabled (plugins.enabled)"
-    return ctx.plugins.read(str(name), str(path))
+    return ctx.plugins.read(str(name), str(path), str(revision), draft=True)
 
 
 async def _plugin_reload(ctx: ToolContext, name: str = "") -> str:
@@ -720,27 +739,34 @@ class ToolRegistry:
         if self.ctx.cfg.plugins.enabled and self.ctx.plugins is not None:
             self._add(Tool(
                 "plugin_create",
-                "Create a new plugin (or overwrite files of an existing one) from "
-                "{relative path: full file content} and hot-load it. main.py must "
-                "define class Plugin subclassing bot.plugin_api.Plugin with a "
-                "tools() list of PluginTool entries. Read the 'plugins' skill and "
-                "the hello template first. The result text reports SyntaxError or "
-                "tracebacks — fix them and call plugin_create again.",
+                "Save a new or edited plugin as a revision. No new code runs until "
+                "a Discord admin approves its exact revision. The current approved "
+                "version keeps running. Read the 'plugins' skill and hello template first. "
+                "Set notify_admin only when asked to tag admins in this conversation.",
                 {"type": "object",
                  "properties": {"name": {"type": "string",
                                          "description": "plugin name, [a-z][a-z0-9_]"},
                                 "files": {"type": "object",
                                           "additionalProperties": {"type": "string"},
-                                          "description": "relative path -> full content"}},
+                                          "description": "relative path -> full content"},
+                                "notify_admin": {"type": "boolean", "default": False}},
                  "required": ["name", "files"], "additionalProperties": False},
                 _plugin_create))
             self._add(Tool(
+                "plugin_request_approval",
+                "Tag configured Discord admins in this conversation for a pending revision. "
+                "Use only when the user asks to tag admins.",
+                {"type": "object", "properties": {"name": {"type": "string"}},
+                 "required": ["name"], "additionalProperties": False},
+                _plugin_request_approval))
+            self._add(Tool(
                 "plugin_read",
-                "Read plugin files: path '.' lists the plugin dir; otherwise returns "
-                "numbered file content (e.g. main.py)",
+                "Read a plugin revision (latest draft by default, otherwise active). "
+                "Path '.' lists files; specify a path to read numbered source lines.",
                 {"type": "object",
                  "properties": {"name": {"type": "string", "description": "plugin name"},
-                                "path": {"type": "string", "default": "."}},
+                                "path": {"type": "string", "default": "."},
+                                "revision": {"type": "string", "default": ""}},
                  "required": ["name"], "additionalProperties": False},
                 _plugin_read))
             self._add(Tool(
@@ -750,7 +776,7 @@ class ToolRegistry:
                 _plugin_list))
             self._add(Tool(
                 "plugin_reload",
-                "Hot-reload one plugin by name, or every plugin when name is omitted",
+                "Reload only installed or approved versions, never pending revisions",
                 {"type": "object",
                  "properties": {"name": {"type": "string"}},
                  "additionalProperties": False},
@@ -762,7 +788,7 @@ class ToolRegistry:
                 {"type": "object",
                  "properties": {"name": {"type": "string", "description": "plugin name"}},
                  "required": ["name"], "additionalProperties": False},
-                _plugin_delete))
+                _plugin_delete, admin_only=True))
         if self.ctx.cfg.dashboard.enabled and self.ctx.dashboard is not None \
                 and getattr(self.ctx.cfg.dashboard, "agent_edit", True):
             self._add(Tool(
@@ -863,6 +889,9 @@ class ToolRegistry:
 
             self._add(Tool(name, schema["function"]["description"],
                            schema["function"]["parameters"], handler))
+        if self.ctx.plugins is not None:
+            for active in self.ctx.plugins.loaded.values():
+                self.add_plugin_tools(active.tools)
 
     def _add(self, tool: Tool) -> None:
         if any(t.name == tool.name for t in self.tools):
@@ -874,9 +903,9 @@ class ToolRegistry:
         for t in tools:
             self._add(t)
 
-    def remove_plugin_tools(self, names: list[str]) -> None:
-        drop = set(names)
-        self.tools = [t for t in self.tools if t.name not in drop]
+    def remove_plugin_tools(self, tools: list[Tool]) -> None:
+        drop = {id(tool) for tool in tools}
+        self.tools = [t for t in self.tools if id(t) not in drop]
 
     def openai_schema(self) -> list[dict]:
         return [{"type": "function",

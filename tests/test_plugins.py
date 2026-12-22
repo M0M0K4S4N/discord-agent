@@ -83,6 +83,17 @@ def make(tmp_path, **plug_kwargs):
     return mgr, reg
 
 
+def submit(mgr, name, files):
+    result = mgr.create(name, files)
+    assert "PENDING APPROVAL" in result, result
+    return result.split()[3]
+
+
+def activate(mgr, name, files):
+    revision = submit(mgr, name, files)
+    return mgr.approve(name, revision)
+
+
 def tool_names(reg):
     return [t.name for t in reg.tools]
 
@@ -131,20 +142,49 @@ def test_api_version_mismatch_refused(tmp_path):
 
 def test_create_and_delete_roundtrip(tmp_path):
     mgr, reg = make(tmp_path)
-    assert mgr.create("dice", {"main.py": HELLO_MAIN}).startswith("loaded plugin 'dice'")
+    assert activate(mgr, "dice", {"main.py": HELLO_MAIN}).startswith("loaded plugin 'dice'")
     assert "roll_dice" in tool_names(reg)
-    assert (mgr.root / "dice" / "plugin.yaml").is_file()  # manifest auto-written
+    assert "api_version: 1" in mgr.read("dice", "plugin.yaml")
     assert mgr.delete("dice") == "deleted plugin 'dice'"
     assert not (mgr.root / "dice").exists()
     assert "roll_dice" not in tool_names(reg)
 
 
-def test_create_upsert_hot_reloads(tmp_path):
+def test_edit_keeps_active_version_across_reload_and_restart(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("dice", {"main.py": HELLO_MAIN})
-    mgr.create("dice", {"main.py": HELLO_MAIN.replace("rolled:", "rolled2:")})
-    out = asyncio.run(reg.dispatch("roll_dice", {}, is_admin=True))
-    assert out.startswith("rolled2:")
+    first = submit(mgr, "dice", {"main.py": HELLO_MAIN, "notes.md": "Preserve me"})
+    assert mgr.approve("dice", first).startswith("loaded")
+    draft = submit(mgr, "dice", {"main.py": HELLO_MAIN.replace("rolled:", "rolled2:")})
+    assert first != draft
+    assert "Preserve me" in mgr.read("dice", "notes.md", draft)
+    assert first in mgr.list() and draft in mgr.list()
+    assert mgr.reload("dice").startswith("loaded")
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=False)) == "rolled: 1d6"
+
+    fresh = PluginManager(mgr.root, mgr.cfg, reg)
+    mgr.unload("dice")
+    assert fresh.load_all().startswith("1 loaded")
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=False)) == "rolled: 1d6"
+    assert fresh.approve("dice", draft).startswith("loaded")
+    fresh.unload("dice")
+    assert PluginManager(mgr.root, mgr.cfg, reg).load_all().startswith("1 loaded")
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=False)) == "rolled2: 1d6"
+
+
+
+def test_edit_of_installed_plugin_preserves_its_code_until_approval(tmp_path):
+    mgr, reg = make(tmp_path)
+    installed = write_plugin(mgr.root, "hello")
+    assert mgr.load("hello").startswith("loaded")
+    draft = submit(mgr, "hello", {"main.py": HELLO_MAIN.replace("rolled:", "new:")})
+    assert (installed / "main.py").read_text() == HELLO_MAIN
+    mgr.unload("hello")
+    fresh = PluginManager(mgr.root, mgr.cfg, reg)
+    assert fresh.load_all().startswith("1 loaded")
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=False)) == "rolled: 1d6"
+    assert fresh.approve("hello", draft).startswith("loaded")
+    assert (installed / "main.py").read_text() == HELLO_MAIN
+    assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=False)) == "new: 1d6"
 
 
 def test_create_validations(tmp_path):
@@ -161,13 +201,36 @@ def test_create_size_and_count_caps(tmp_path):
     assert "max_file_bytes" in mgr.create("big", {"a.py": "x" * 100})
 
 
-def test_pending_approval_flow(tmp_path):
-    mgr, reg = make(tmp_path, auto_approve=False)
-    msg = mgr.create("dice", {"main.py": HELLO_MAIN})
-    assert "PENDING APPROVAL" in msg
+def test_pending_new_plugin_never_imported_before_approval(tmp_path):
+    mgr, reg = make(tmp_path)
+    sentinel = tmp_path / "imported"
+    main = f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n" + HELLO_MAIN
+    rev = submit(mgr, "dice", {"main.py": main})
     assert "roll_dice" not in tool_names(reg)
-    assert mgr.approve("dice").startswith("loaded plugin 'dice'")
+    assert not (mgr.root / "dice").exists()
+    assert mgr.reload("dice").startswith("SKIP")
+    assert mgr.reload_all().startswith("0 loaded")
+    # A runtime-data directory cannot become the approved source of a draft.
+    write_plugin(mgr.root, "dice", main)
+    fresh = PluginManager(mgr.root, mgr.cfg, reg)
+    assert fresh.load_all().startswith("0 loaded")
+    assert rev in fresh.list()
+    assert not sentinel.exists()
+    assert fresh.approve("dice", rev).startswith("loaded plugin 'dice'")
+    assert sentinel.exists()
     assert "roll_dice" in tool_names(reg)
+
+
+def test_stale_approval_cannot_activate_a_different_revision(tmp_path):
+    mgr, reg = make(tmp_path)
+    first = submit(mgr, "dice", {"main.py": HELLO_MAIN})
+    second = submit(mgr, "dice", {"details.txt": "updated"})
+    assert first != second
+    assert not mgr.read("dice", "details.txt", first).startswith("1|")
+    assert mgr.approve("dice", first).startswith("ERROR")
+    assert not tool_names(reg)
+    assert mgr.approve("dice", second).startswith("loaded")
+    assert mgr.approve("dice", second).startswith("ERROR")
 
 
 def test_disabled_plugin_skipped(tmp_path):
@@ -179,12 +242,12 @@ def test_disabled_plugin_skipped(tmp_path):
 
 def test_reload_runs_teardown_then_loads(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("ticker", {"main.py": TICKER_MAIN})
+    activate(mgr, "ticker", {"main.py": TICKER_MAIN})
     assert mgr.reload("ticker").startswith("loaded")
     assert (mgr.root / "ticker" / "teardown.flag").is_file()
     assert (mgr.root / "ticker" / "setup.flag").is_file()
     listing = mgr.read("ticker")
-    assert "setup.flag" in listing and "__pycache__" not in listing
+    assert "main.py" in listing and "setup.flag" not in listing
 
 
 CORO_TASKS_MAIN = '''\
@@ -246,7 +309,7 @@ def test_bad_task_entry_does_not_break_loading(tmp_path, caplog):
 
 def test_tasks_and_on_message_hook(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("ticker", {"main.py": TICKER_MAIN})
+    activate(mgr, "ticker", {"main.py": TICKER_MAIN})
 
     async def drive():
         mgr.start_all_tasks()
@@ -261,16 +324,16 @@ def test_tasks_and_on_message_hook(tmp_path):
 
 def test_on_message_exception_isolated(tmp_path):
     mgr, _ = make(tmp_path)
-    mgr.create("ticker", {"main.py": TICKER_MAIN.replace(
+    activate(mgr, "ticker", {"main.py": TICKER_MAIN.replace(
         'f.write(f"{author}: {text}\\n")', "raise RuntimeError('boom')")})
     mgr.emit_message("momoka", "hi")  # must not raise
 
 
 def test_plugin_read_path_jail(tmp_path):
     mgr, _ = make(tmp_path)
-    mgr.create("dice", {"main.py": HELLO_MAIN})
-    assert "|" in mgr.read("dice", "main.py")  # numbered content
-    assert "escapes" in mgr.read("dice", "../config.yaml")
+    revision = submit(mgr, "dice", {"main.py": HELLO_MAIN})
+    assert "|" in mgr.read("dice", "main.py", revision)  # numbered content
+    assert "escapes" in mgr.read("dice", "../config.yaml", revision)
 
 
 # ---------- draft-then-swap: a bad rewrite must never go live ----------
@@ -304,7 +367,8 @@ GOOD_SELF_TEST_MAIN = SELF_TEST_MAIN.replace("if not self.ready:", "if False:")
 
 def test_broken_reload_keeps_the_running_version(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("dice", {"main.py": HELLO_MAIN})
+    write_plugin(mgr.root, "dice")
+    mgr.load("dice")
     (mgr.root / "dice" / "main.py").write_text(IMPORT_BOOM, encoding="utf-8")
     msg = mgr.reload("dice")
     assert msg.startswith("ERROR") and "kaboom" in msg
@@ -315,14 +379,25 @@ def test_broken_reload_keeps_the_running_version(tmp_path):
     assert out == "rolled: 3d8"
 
 
-def test_failed_create_restores_previous_files(tmp_path):
+def test_failed_approval_leaves_previous_revision_active(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("dice", {"main.py": HELLO_MAIN})
-    msg = mgr.create("dice", {"main.py": IMPORT_BOOM})
-    assert msg.startswith("ERROR") and "restored" in msg
-    assert (mgr.root / "dice" / "main.py").read_text(encoding="utf-8") == HELLO_MAIN
-    assert "dice" in mgr.loaded
+    first = submit(mgr, "dice", {"main.py": HELLO_MAIN})
+    mgr.approve("dice", first)
+    draft = submit(mgr, "dice", {"main.py": IMPORT_BOOM})
+    reg.rebuild()
+    msg = mgr.approve("dice", draft)
+    assert msg.startswith("ERROR") and "kaboom" in msg
+    assert mgr.read("dice", "main.py") == mgr.read("dice", "main.py", first)
+    assert draft in mgr.list() and "PENDING APPROVAL" in mgr.list()
     assert asyncio.run(reg.dispatch("roll_dice", {}, is_admin=True)).startswith("rolled:")
+
+
+def test_failing_approval_self_test_does_not_activate_first_revision(tmp_path):
+    mgr, reg = make(tmp_path)
+    revision = submit(mgr, "needy", {"main.py": SELF_TEST_MAIN})
+    assert "not activated" in mgr.approve("needy", revision)
+    assert not tool_names(reg)
+    assert "PENDING APPROVAL" in mgr.list()
 
 
 def test_self_test_failure_keeps_running_version(tmp_path):
@@ -357,8 +432,9 @@ def test_passing_self_test_loads(tmp_path):
 
 def test_reload_all_survives_one_broken_plugin(tmp_path):
     mgr, reg = make(tmp_path)
-    mgr.create("dice", {"main.py": HELLO_MAIN})
-    mgr.create("ticker", {"main.py": TICKER_MAIN})
+    activate(mgr, "dice", {"main.py": HELLO_MAIN})
+    write_plugin(mgr.root, "ticker", main=TICKER_MAIN)
+    mgr.load("ticker")
     (mgr.root / "ticker" / "main.py").write_text(IMPORT_BOOM, encoding="utf-8")
     out = mgr.reload_all()
     assert "1 loaded, 1 failed" in out
